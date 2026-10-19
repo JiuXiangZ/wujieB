@@ -1,0 +1,15 @@
+# ---- 密钥与本地环境，绝不提交 ----
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# ---- 运行产物（每次跑都会重新生成）----
+practice-output/
+agent.zip
+
+# ---- 编辑器/系统杂项 ----
+.vscode/
+.DS_Store
+Thumbs.db
