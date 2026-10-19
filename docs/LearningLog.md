@@ -210,3 +210,51 @@
 - 报错信息 ≠ 真因，要顺着崩溃报告的 `Caused by` 一层层往下剥
 - 改环境变量后，先怀疑有没有旧的后台常驻进程还在跑
 - 想缩短试错，靠的不是「跑得更快」，而是「把变量变少」
+
+## 2026-10-19 · Docker 与官方比赛环境
+
+### Goals
+
+- [x] Goal 1 · 装 Docker Desktop、拉官方镜像
+- [x] Goal 2 · 打包 agent.zip 并跑通最小验证（woodcraft）
+- [x] Goal 3 · 工作区迁到 E 盘正本 + GitHub 备份
+
+### Where I place / what I name
+
+- 工作区正本：`E:\Competition\AI edgeless cup\B\`
+- 官方开发包：`B\wujie-world-starter\`（挂载进容器 `/workspace`）
+- 提交包：`agent.zip`（根目录 `agent.py` + `config.json`）
+- 跑试产物：`practice-output\world-xxxx\`（`review.html` / `replay.mp4` / `steps.jsonl` / `result.json`）
+- 本机实验环境：`B\.venv`（Windows，Python 3.11.9）
+
+### What I learned
+
+1. Docker 镜像分层；`docker pull` 分"下载层"与"解包组装"两阶段，组装阶段 `docker images` 暂时看不到镜像属正常
+2. 免费公共镜像源对 4~5GB 大镜像会分时段限流（卡 `Pulling fs layer`、无数据传输）→ 换低峰 / 代理直连 / 要 tar 包
+3. **拉取期间重启 Docker Desktop 会清空已下载层缓存**，进度归零
+4. 容器与宿主机靠 `--mount type=bind,source=<宿主>,target=/workspace` 共享**同一份**文件
+5. `-e PYTHONPATH=/workspace` 让容器能找到开发包模块
+6. 离线练习加 `--network none`；**要调模型必须去掉它**
+7. 镜像内跑图形程序靠 `xvfb-run`（虚拟显示器 / 无头）
+8. 动作 = 8 个整数，`limits=[3,3,4,25,25,8,244,36]`；**任一项越界 → 该步动作被丢弃、记为无效**
+9. **动作默认每 20 步才重新决策**，其间重复上一次动作 → `前进=1` 是连走 20 步，不是 1 步
+10. **转头（下标 3、4）和一次性操作（下标 5 ∈ {2,4,5,6,7}）只生效一次**，非决策步要归零
+11. `crosshair_hit`：准心命中**最近的第一个**方块（10 米内、穿不过墙）；空气 → `block_name="none_in_range"`；命中则给 `traced_block_x/y/z` 绝对坐标
+12. 一步前进 ≈ **0.15 格**（实测），不是 1 格
+13. 模型调用：`ModelClient.chat(text, images=[...])`，图片拼成 `data:image/jpeg;base64,...` 发给多模态模型
+14. 密钥三分：`DS_API_KEY`（自用）｜`UESTC_MODEL_API_KEY/URL/NAME`（框架调模型）｜`EVALUATION_API_TOKEN/URL`（框架发给 agent 的临时令牌）；**zip 内绝不出现密钥**
+15. 框架**只执行 `agent.py`**；`model_agent.py` 是参考样例、不会被调用
+
+### Issues & Fixes
+
+- Problem: `docker pull` 卡在 `Pulling fs layer`、无数据传输
+  - Cause: 免费镜像源对大镜像分时段限流
+  - Solution: [我] 改用代理 `127.0.0.1:7897` 直连 `docker.io`
+- Problem: 重启 Docker Desktop 后拉取进度归零
+  - Cause: 重启清空已下载层缓存
+  - Solution: 拉取期间不重启 Docker
+
+### Takeaways
+
+- 大镜像下载别反复无效重试，换时段 / 换直连 / 要 tar 包
+- `--network none` = 离线练习；调模型记得去掉

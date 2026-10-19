@@ -90,3 +90,32 @@
 - [AI] `LearningLog.md` 新增「Git 提交流程」与「MineDojo 打通（环境层知识）」两节
 - **记下一个想法（未验证）**：环境观测字段目前固定 9 个。若后续某一步反复缺关键信息，可考虑「按任务需要扩充观测字段」（如把最近 N 步的状态变化、目标物的相对方位直接做成环境输出），以减少每步推理负担。属改环境配置的进阶内容，可行性待确认，当前不影响主线。
   - [AI] 已同步记入 README「探索方向 · 已记录的想法（2026-10-18）」
+
+## 2026-10-19（官方 Docker 路线打通 + 工作区迁移）
+
+- [我] 安装并启动 Docker Desktop（WSL2 后端）
+- [AI] 拉取官方镜像 `docker.io/streetartist/uestc-minecraft-controller`（约 4.2GB）
+  - 多次失败：免费公共镜像源分时段限流，卡在 `Pulling fs layer`、无层数据传输
+  - 中途重启过一次 Docker Desktop → 已下载的层缓存被清空、进度归零
+  - [AI] 定位问题（免费镜像源分时段限流）；[我] 改用代理 `127.0.0.1:7897` 直连 `docker.io`，拉取成功
+  - [我] 全程反复要求 [AI] 每步报告拉取进度
+- [AI] 打包 `agent.zip`（根目录 `agent.py` + `config.json`）
+- [AI] 跑通最小验证：`docker run ... --only woodcraft` → **exit 0，耗时约 4 分钟**，产物落 `practice-output/world-*/`
+  - [我] 核查验证结果
+- [我] 重新规划环境：把工作区正本从 WSL `~/wujie` 迁到 `E:\Competition\AI edgeless cup\B\`（`docs\` / `archive\` / `wujie-world-starter\`），Docker 挂载路径不变
+- [我] 新建 GitHub 私有仓库 `JiuXiangZ/wujieB`，并 [我] 亲手 `push`（首次提交 `d819838`）；`.gitignore` 覆盖 `.env` / `.venv` / `practice-output` / `agent.zip`
+- [AI] 依 [我] 要求建 Windows venv（Python 3.11.9）并装 `requests`、`python-dotenv`（仅供本机调 API 实验）
+- [AI] 认全官方观测 12 字段 + 动作 8 数字（下标 / 范围见开发包代码）
+
+### 结论与数字（供答辩引用）
+
+- [AI] 实测 **一步前进 ≈ 0.1515 格**（读 `steps.jsonl`：第 1→2 步 z 差 0.1515，x / y 不变）→ 走 1 格约 6~7 步；一次决策（重复 20 步）约走 3 格
+- [AI] 动作**每 20 步重复一次**；转头（下标 3、4）与一次性操作（下标 5 ∈ {2,4,5,6,7}）**只生效一次**，非决策步需归零
+- [AI] 准心：10 米内、只命中**最近的第一个**方块、穿不过墙；命中空气 → `block_name = "none_in_range"`
+- [AI] 版本推断：`log` / `log2` 命名 → 1.13 之前（疑似 1.11.2，待确认）
+- [AI] 重读官方原文（WJ-OW-001）修正 3 条：① 正式测评为**多个隐藏随机种子** ② **效率 40 分按「环境步数」**，LLM / Token 不计步、不直接计分 ③ 提交 = 代码 ZIP + 网页说明 + 技术报告 PDF（网页说明不能替代 PDF）
+
+### 踩坑记录
+
+- 大镜像（4~5GB）拉取：免费公共镜像源**分时段限流**；**拉取期间重启 Docker Desktop 会清空层缓存**（教训）
+- 口径修正：此前"世界用固定种子"有误 → 以官方原文为准（正式测评为**多个隐藏随机种子**）
