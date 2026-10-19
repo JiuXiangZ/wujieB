@@ -35,40 +35,24 @@
 
 评分占比约 30%。写清：环境与依赖、运行步骤、别人照着能否跑出同样结果。
 
-### 环境与依赖（已完成部分）
+### 环境与依赖
 
-- 系统：Windows + WSL2（Ubuntu 26.04.1 LTS，用户 jiuxiangz）
-- 工作区：`~/wujie`
-- Python 环境：venv（Python 3.14.4），已装 `requests`、`python-dotenv`
-- 环境管理：Miniconda 3（conda 26.9.3，路径 `/home/jiuxiangz/miniconda3`），为后续安装 MineDojo 准备
-- 密钥：`.env` 存 `DS_API_KEY`，已写入 `.gitignore`（不进仓库）
-- 代码仓库：GitHub `JiuXiangZ/wujie`
-- 复现命令：`python -m venv .venv && source .venv/bin/activate && python -m pip install requests python-dotenv`
-- MineDojo 环境：conda 环境 `minedojo`（Python 3.9）+ MineDojo 本体
-- 系统依赖（**运行必需**）：`sudo apt install xvfb x11-xserver-utils`
-  - `xvfb` —— 虚拟显示器，让无头环境能跑 Minecraft
-  - `x11-xserver-utils` —— 提供 `xrandr` 命令（LWJGL 2.9.4 靠它枚举显示模式，缺了会直接崩）
-- 无头运行方式：`xvfb-run -a -s "-screen 0 1024x768x24" python minedojo_observe.py`
-- 已修复的上游问题：`Malmo/Minecraft/build.gradle` 的 MixinGradle 依赖源失效（jitpack 该 commit 构建为 `Error`）→ 改用 `repo.spongepowered.org` + `org.spongepowered:mixingradle:0.6-SNAPSHOT`
-- 观测脚本：`minedojo_observe.py`（reset 打印首帧 + 前进 5 步，输出 `frame_reset.png` / `frame_step5.png`）
-- 排障备用工具（**非运行必需**，仅用于定位问题，不影响复现）：
-  - `glxinfo`（来自 `mesa-utils`）—— 检测「本环境到底有没有 OpenGL 能力、版本多少」。实测 Xvfb 下为 `llvmpipe` / OpenGL 4.5，据此**排除「显卡驱动缺失」**
-  - `xdpyinfo`（来自 `x11-utils`）—— 检测「X 服务器提供哪些扩展与分辨率」。对比 WSLg 与 Xvfb 后确认两者都有 RANDR + GLX，据此**排除「X 服务器能力不足」**
-  - 两者的作用是「排除法」：把显卡驱动、GL 能力、X 服务器扩展这三个方向逐个划掉，最后才锁定真因是**缺 `xrandr` 命令**
-
-### 正式测评路线 · 官方 Docker 镜像（已完成部分）
-
-- 官方指定路线：**智能体开发包 + Docker 比赛镜像**（不再使用手工搭建的 WSL 原生 MineDojo 环境）
-- 镜像：`docker.io/streetartist/uestc-minecraft-controller`（**拉取期间勿重启 Docker Desktop**，否则已下载层缓存会被清空）
-- 运行要点：
-  - 开发包挂载：`--mount type=bind,source=<开发包目录>,target=/workspace`（容器与宿主机是**同一份**文件）
-  - `-e PYTHONPATH=/workspace`
-  - `--package /workspace/agent.zip`、`--scenes /workspace/practice-scenes.json`、`--output /workspace/practice-output`
-  - `--entrypoint xvfb-run`（无头虚拟显示器）
-  - 离线练习加 `--network none`；**要调模型时必须去掉它**
-- 产物：`practice-output/world-xxxx/`（`review.html` / `replay.mp4` / `steps.jsonl` / `result.json`）
-- 提交包：`agent.zip`（根目录放 `agent.py` + `config.json`；≤20MiB / ≤256 文件 / 解压 ≤64MB）
-- 本机实验环境：Windows venv（Python 3.11.9）+ `requests`、`python-dotenv`
+- **正式测评路线（当前使用）**：官方**智能体开发包 + Docker 比赛镜像**
+  - 宿主：Windows + Docker Desktop（WSL2 后端）
+  - 镜像：`docker.io/streetartist/uestc-minecraft-controller`（**拉取期间勿重启 Docker Desktop**，否则已下载层缓存会被清空）
+  - 工作区正本：`E:\Competition\AI edgeless cup\B\`（`docs\` / `archive\` / `wujie-world-starter\`）
+  - 运行要点：
+    - 挂载：`--mount type=bind,source=<开发包目录>,target=/workspace`（容器与宿主机是**同一份**文件）
+    - `-e PYTHONPATH=/workspace`；`--entrypoint xvfb-run`
+    - `--package /workspace/agent.zip`、`--scenes /workspace/practice-scenes.json`、`--output /workspace/practice-output`
+    - 离线练习加 `--network none`；**要调模型时必须去掉**
+  - 产物：`practice-output/world-xxxx/`（`review.html` / `replay.mp4` / `steps.jsonl` / `result.json`）
+  - 提交包：`agent.zip`（根目录放 `agent.py` + `config.json`；≤20MiB / ≤256 文件 / 解压 ≤64MB）
+- **本机 API 实验环境**：Windows venv（Python 3.11.9）+ `requests`、`python-dotenv`
+  - 复现：`python -m venv .venv` → `.\.venv\Scripts\Activate.ps1` → `python -m pip install requests python-dotenv`
+- **密钥**：`.env` 存 `DS_API_KEY`，已写入 `.gitignore`（不进仓库）
+- **代码仓库**：GitHub `JiuXiangZ/wujieB`
+- **历史尝试（已弃用）**：早期按官方入门资料在 WSL2 手工搭建 MineDojo 原生环境 —— WSL2 + Ubuntu、Miniconda 管理 Python、修复 `build.gradle` 的 MixinGradle 依赖源失效、装 `xvfb` / `x11-xserver-utils`（真因是缺 `xrandr` 命令导致 LWJGL 枚举显示模式崩溃），并用 `minedojo_observe.py` 跑通一次观测（`rgb` 3×160×256）。后按**官方指定路线改用 Docker 镜像**，该原生环境不再使用；完整排障细节见 `DailyProgress.md` / `LearningLog.md`。
 
 ## 三、结果与局限分析（待填写）
 
