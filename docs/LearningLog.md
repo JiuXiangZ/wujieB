@@ -237,7 +237,7 @@
 6. 离线练习加 `--network none`；**要调模型必须去掉它**
 7. 镜像内跑图形程序靠 `xvfb-run`（虚拟显示器 / 无头）
 8. 动作 = 8 个整数，`limits=[3,3,4,25,25,8,244,36]`；**任一项越界 → 该步动作被丢弃、记为无效**
-9. **动作默认每 20 步才重新决策**，其间重复上一次动作 → `前进=1` 是连走 20 步，不是 1 步
+9. **动作默认每 20 步才重新决策**，其间重复上一次动作 → `前进=1` 是连走 20 步，不是 1 步（这个 20 是**示例 agent 自己**的节奏：`model_agent.py` 的 `model_interval` 默认 20、可取任意正整数；框架每一步都调 `act()`，**环境并不强制 20 步**）
 10. **转头（下标 3、4）和一次性操作（下标 5 ∈ {2,4,5,6,7}）只生效一次**，非决策步要归零
 11. `crosshair_hit`：准心命中**最近的第一个**方块（10 米内、穿不过墙）；空气 → `block_name="none_in_range"`；命中则给 `traced_block_x/y/z` 绝对坐标
 12. 一步前进 ≈ **0.15 格**（实测），不是 1 格
@@ -258,3 +258,54 @@
 
 - 大镜像下载别反复无效重试，换时段 / 换直连 / 要 tar 包
 - `--network none` = 离线练习；调模型记得去掉
+
+## 2026-10-20 · Docker 运行、模型发图与随机性
+
+### Goals
+
+- [x] Goal 1 · 跑通第③步最小闭环（读观测 → 拼提示词 → 调模型 → 执行动作）
+- [x] Goal 2 · 验证模型能不能「看图」
+- [x] Goal 3 · 搞清「模型输出随机」到底出在哪一层
+
+### Where I place / what I name
+
+- 提交包：`agent.zip`（根目录 `agent.py` + `config.json`）
+- 实跑产物：`practice-output\world-xxxx\`（`result.json` / `steps.jsonl` / `review.html` / `replay.mp4`）
+- 识图探针：`probe_image_support.py`（用仓库已有真实截图，不依赖 PIL）
+- 分析脚本：`analyze_step3.py`、`check_obs.py`（一次性工具，不进仓库）
+- 第③步场景：`scenes-step3.json`（`max_steps=200` → 每局 10 次模型调用）
+
+### What I learned
+
+1. `docker` 命令找不到，多半是**这个终端窗口在 PATH 生效前就打开了** → 新开窗口，或先把 Docker Desktop 的 `resources\bin` 加进 `$env:PATH`；不一定是 Docker Desktop 没启动（本次引擎其实正常，客户端/服务端 29.8.2）
+2. Token 计数本身就是最好的探针：带图 `prompt_tokens=215` vs 无图 `15` → **差 200 就是图片的真身**；不看画面也能证明「模型确实收到了图」
+3. 官方示例本来就发图（`chat(prompt, images=[...])`）——「DeepSeek 是纯文本所以收不到图」这个判断被 token 数推翻
+4. `temperature` = 采样随机度：0 ≈ 每次挑最可能的词、更高 = 更发散。**但框架没把它暴露出来**（请求体只有 `model / messages / max_tokens / stream`），所以正式 agent 关不掉随机性
+5. 随机性要分层看，混在一起就测不清：
+   - **L1 动作层**：固定输入重复问，能逐字比较 → 最简单
+   - **L2 策略层**：给几个受控选项，看选哪个
+   - **L3 感知层**：判断树的方向、群系、矿洞，需人工标注 ground truth，看「一致性 + 正确率」两个指标
+6. 「同一段提示词、两次动作不同」**不能**证明随机 —— 因为每次喂进去的**观测值不同**。要证明随机，必须**固定输入、重复问 N 次**
+7. 「记录里图是空的」≠「模型没收到图」：日志由 `pdf_runner.py` 用 `include_image=False` 生成，是记录器的选择，不是 agent 的行为
+8. 探针思路复用：**把变量压到最少**，比「跑得更快」更有价值
+
+### Issues & Fixes
+
+- Problem: `docker : 无法将"docker"项识别为 cmdlet…`
+  - Cause: 终端窗口早于 PATH 生效打开（一度被误判为 Docker Desktop 未运行）
+  - Solution: 新开窗口，或先 `$env:PATH = "C:\Users\...\DockerDesktop\resources\bin;$env:PATH"` 再执行
+
+- Problem: 探针脚本报 `ModuleNotFoundError: No module named 'PIL'`
+  - Cause: 首版想用 PIL 现场合成测试图
+  - Solution: 改成直接读仓库里已有的真实截图（`archive\frame_reset.png`），只依赖 requests / dotenv
+
+- Problem: PowerShell 里内联 `python -c` 引号被吞（含反斜杠的路径报 SyntaxError）
+  - Cause: Windows 侧先解析一遍再交给别的程序
+  - Solution: 把检查逻辑写成独立 `.py` 文件再执行
+
+### Takeaways
+
+- 判断「模型有没有收到图」，看 token 差比看图更可靠
+- 想测随机性，先分清是哪一层；固定输入 + 重复 N 次，是唯一的入门条件
+- 「官方示例怎么写」是最省事的正确答案来源 —— 逐字 diff 比凭印象猜靠谱
+- 只看一局的数字不下结论，多局看分布
