@@ -1,0 +1,21 @@
+[
+  {
+    "id": "stepprobe",
+    "label": "自动跳跃判定探针：折返爬 1 格台阶（0 次模型调用）",
+    "task_id": "open-ended",
+    "world_seed": 42,
+    "max_steps": 100,
+    "goals": [
+      "log"
+    ],
+    "objective_labels": [
+      "获得原木"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 42,
+    "mode": "tutorial"
+  }
+]

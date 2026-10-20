@@ -1,0 +1,10 @@
+{
+  "model": {
+    "name": "offline-probe",
+    "api_url": "http://127.0.0.1/",
+    "api_key": "probe-never-called"
+  },
+  "agent": {
+    "model_interval": 20
+  }
+}
