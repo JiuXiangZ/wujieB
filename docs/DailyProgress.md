@@ -531,4 +531,16 @@ git -c http.proxy=http://127.0.0.1:8899 push
 
 **根治建议（待 [我] 执行）**：管理员权限打开 `C:\Windows\System32\drivers\etc\hosts`，把 `127.0.0.1 github.com` 那行注释掉，之后 `git push` 可直连，不必再用代理。
 
+### 最终定论（同日更正）：元凶是 **Watt Toolkit（原名 Steam++）的本地反代**
+
+- **定位证据**：hosts 末尾留有它自己的署名 `# Steam++ Start` … `# Steam++ End`（其它软件不会用这个标记）。
+- **工作原理**：它的「网络加速」是在本机起反向代理，把一批域名在 hosts 里指向 `127.0.0.1` 由自己接管 —— 写进去的正好是 Steam 社区 / GitHub / HuggingFace / Docker Hub / Greasyfork / Google 翻译那一组，与清单完全吻合。
+- **为什么全网黑洞**：程序没运行、加速没开，但 hosts 残留仍在 → `127.0.0.1` 上没人监听 → 这些域名全部连本机空端口。**这是它众所周知的副作用，不是病毒、不是管理员策略。**
+- **[我] 实测（2026-11-12 00:46）**：启动 Watt Toolkit → 一键加速 → 停止加速 → 退出程序，结果：
+  - hosts 大小 **2612 → 830 字节**，`# Steam++ Start/End` 段**自动清空**；
+  - `github.com` 解析恢复为真实 IP `20.205.243.166`；
+  - `git ls-remote` / `git push` **直连成功**，无需任何代理；`git status -sb` 显示 `## main...origin/main`（无 `ahead`）。
+- **结论**：它的设计本来就是「开启加速时改写、停止/正常退出时恢复」。**只要不用任务管理器强杀进程，hosts 永远是干净的**，无需额外配置。若哪天又见残留，重开一次再正常停止即可，或用 `# Steam++ Start/End` 段清理脚本。
+- **我起的临时代理 `proxy-github.py` 已停止**（`127.0.0.1:8899` 已释放），保留在仓库里备用。
+
 **遗留文件**：`proxy-github.py`（保留，下次推送可用）、`hosts.bak-20261112`（hosts 原文件备份）、`gh-proxy.log` / `gh-proxy.err`（代理日志，可删）。
