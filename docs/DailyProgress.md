@@ -484,3 +484,51 @@
 | 4 | 挖到 5 个圆石就停 | 复用了旧模块的 `DIG_MAX=500` | PAIR 独立 `PAIR_MAX_STEPS=1400`，不动旧模块 |
 
 **科技树 5/11 → 8/11**（新增 `cobblestone` / `stone_pickaxe` / `furnace`）。
+
+### 环境问题归档：`git push` 失败的真因是 hosts 劫持（[AI] 排查 + 代跑推送，[我] 授权）
+
+**症状**
+- `git push` → `fatal: unable to access 'https://github.com/...': Failed to connect to github.com:443 after 2071 ms`
+- 换成本地代理后 → `Proxy CONNECT aborted`，且代理日志里**一条 CONNECT 记录都没有**
+
+**排查过程（全部有命令输出）**
+
+| 步骤 | 结果 |
+|---|---|
+| 常见代理端口 7897 / 7890 / 1080 / 10808 / 10809 | **全部关闭**（代理软件没开），git 也没配代理 |
+| `Resolve-DnsName github.com` | 解析到 **127.0.0.1** ← 关键线索 |
+| `C:\Windows\System32\drivers\etc\hosts` | **26 个 GitHub 域名被指向 `127.0.0.1`**（第 66 行 `127.0.0.1 github.com`），连同 steam / youtube / translate / huggingface 等 |
+| `Test-NetConnection 20.205.243.166 -Port 443` | **开放** |
+| TLS 直连 `20.205.243.166:443`，`server_hostname=github.com` | **TLSv1.3 握手成功** |
+| `ssh.github.com:443` | 开放（但 `~/.ssh` 不存在，没有 SSH key，走不了 SSH 方案） |
+
+结论：**网络本身通，是本机 hosts 把 github.com 指到了本机**，git 于是连 127.0.0.1:443。
+
+**修复尝试**
+
+1. 修改 hosts（只注释那一行）→ **`访问被拒绝`**（当前进程非管理员）。已把原文件备份为 `B\hosts.bak-20261112`。
+2. 改用「本地定向代理」`B\proxy-github.py`：监听 `127.0.0.1:8899`，CONNECT 时把 `github.com` 换成真实 IP `20.205.243.166`（证书仍按客户端请求的 SNI 校验，TLS 正常）。
+
+**中途踩到的坑（值得记）**
+
+- 排查中先起过 docker-desktop WSL 里的 `proxy.py`（监听 `0.0.0.0:8899`）。WSL2 会把 WSL 端口转发到 Windows 的 `localhost` → **Windows 的 `127.0.0.1:8899` 实际连到了 WSL 里那个旧的直连代理**（它连 github 同样失败），而新起的本地代理日志里一条记录都没有。
+- 症状识别：**「报错说代理有问题，但代理日志完全没记录」= 根本没连到你以为的那个进程**。用 `wsl -d docker-desktop -- pkill -f /tmp/proxy.py` 释放端口后立刻成功。
+
+**最终命令与结果**
+
+```powershell
+# 释放 WSL 里占用的 8899（若之前起过）
+wsl -d docker-desktop -- pkill -f /tmp/proxy.py
+# 起本地定向代理
+cd "E:\Competition\AI edgeless cup\B"
+Start-Process -FilePath ".\.venv\Scripts\python.exe" -ArgumentList "proxy-github.py" -WindowStyle Hidden
+# 推送
+git -c http.proxy=http://127.0.0.1:8899 push
+```
+
+- 结果：`0a2ab54..b987bdc  main -> main`，`git status -sb` 无 `ahead` ✓
+- 本次提交：`b987bdc 石器档打通：两格交界下挖法 PAIR + 工作台事务 TABLE`（36 files changed, 6973 insertions）
+
+**根治建议（待 [我] 执行）**：管理员权限打开 `C:\Windows\System32\drivers\etc\hosts`，把 `127.0.0.1 github.com` 那行注释掉，之后 `git push` 可直连，不必再用代理。
+
+**遗留文件**：`proxy-github.py`（保留，下次推送可用）、`hosts.bak-20261112`（hosts 原文件备份）、`gh-proxy.log` / `gh-proxy.err`（代理日志，可删）。

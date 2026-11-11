@@ -31,3 +31,6 @@ agent-craft.zip
 .tmp-frames/
 probes/capture/
 probe-p2.zip
+gh-proxy.log
+gh-proxy.err
+hosts.bak-*
