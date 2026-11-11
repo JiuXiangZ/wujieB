@@ -1,0 +1,21 @@
+[
+  {
+    "id": "tree-open",
+    "label": "第⑥步实验：开局找树砍原木（LLM 全自主，样本局）",
+    "task_id": "open-ended",
+    "world_seed": 42,
+    "max_steps": 500,
+    "goals": [
+      "log"
+    ],
+    "objective_labels": [
+      "获得原木"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 42,
+    "mode": "tutorial"
+  }
+]

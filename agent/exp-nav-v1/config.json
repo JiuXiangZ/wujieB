@@ -1,0 +1,12 @@
+{
+  "model": {
+    "name": "",
+    "api_url": "",
+    "api_key": ""
+  },
+  "agent": {
+    "max_output_tokens": 64,
+    "max_asks": 3,
+    "max_calls": 8
+  }
+}

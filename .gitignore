@@ -17,3 +17,17 @@ probes/*.zip
 .vscode/
 .DS_Store
 Thumbs.db
+practice-output*/
+agent-craft.zip
+.dsh-vision-router/
+.mnemon/
+.tmp-frames/
+probes/capture/
+probe-p2.zip
+practice-output*/
+agent-craft.zip
+.dsh-vision-router/
+.mnemon/
+.tmp-frames/
+probes/capture/
+probe-p2.zip

@@ -1,0 +1,2646 @@
+"""无界探索 B 赛道 · 参赛 agent（v4.0）——分层架构见 import 之后的 ARCHITECTURE 注释
+
+阶段
+  S0 发现：问模型 {树在吗, 水平偏移 x, 树干在上/平/下, 远中近}
+           → 按 x 换算成 15° 档位转身；画面里没树就右转 30° 边找边看
+  SWEEP   ：模型预算用尽（或连续看不到树）→ 本地三档扫描：仰 30° / 水平 / 俯 20°
+  S1 靠近：每 30 步重问一次方向（最多 2 次），随时修正航向；准心命中木头立刻锁定
+           走路时按「上/平/下」保持俯仰，前进和抬头可以同一步完成
+  STAIR   ：贴住 2 格高的墙 + 画面里有树 + 树在高处 → 连按攻击削掉上格，
+           墙变 1 格后起跳上去（一组台阶最多 4 次，避免把步数耗在垂直井里）
+  JUMP    ：一格台阶 → 前进+起跳；y 净增 ≥1 算上去，否则右转 30°
+  NAV     ：撞到树叶 → 用树叶坐标当信标走到树冠前
+  LOOK    ：15° 步长环视，俯 15° + 仰 15° 共两档（每档 12 步 = 180°）
+            树叶挡脸时先 CLEAR 打掉再看；失败后信标冷却 60 步，让 S0 有机会问模型
+  S2 对准：用绝对坐标算方位角/俯仰角
+  S3 挖   ：连按 下标5=3 直到方块消失；被树叶挡住 → CLEAR
+  PICK    ：走到掉落点等拾取
+  RET     ：离出生点超过 30 米 → 回撤
+
+关键约束
+  · 只有 S0 / S1 的重问会调用模型，上限 8 次；其余阶段 0 调用
+  · 所有转向、对准、受阻判定都基于绝对 position / yaw / pitch
+  · 树干 = wood（1.11.2）/ log / log2；草花蘑菇可直接穿过，不算障碍
+"""
+import json
+import math
+
+from model_api import ModelClient
+
+# ============================================================================
+# ARCHITECTURE —— 四层职责严格分离（依据 行走模块设计.md §6）
+#
+#   【任务层】按任务终局目标选动作，不关心"看到什么"
+#        SEARCH 找树取木 → CRAFT 木制合成 → DIG 下矿 → CRAFT 石制合成
+#   【感知层】EnvPerception：只输出事实（格网 / g / 坐标 / 地形类别），
+#            绝不产生动作。看到"一格台阶"不会自动去跳 —— 跳不跳由任务决定。
+#   【守卫层】横切否决：岩浆、水、悬空 → 停手
+#   【恢复层】卡住才介入：挖了但没下降 → 前进 1 步
+#
+#   感知的两个粒度：
+#       scan_step()  4 方向 × 2 俯仰 = 8 条射线 = 8 步 → env_map 格网（开挖前一次）
+#       probe_step() 1 条 45° 前方射线 = 1~2 步 → g = EYE_H − d/√2（每格一次）
+# ============================================================================
+
+WOODS = {"wood", "log", "log2"}
+
+# 必须靠近工作台（3x3）才能合成的物品。木镐虽是 3x1+2x1 也属于 3x3 配方。
+TABLE_3X3 = {"wooden_pickaxe", "stone_pickaxe", "wooden_axe", "stone_axe",
+             "wooden_shovel", "stone_shovel", "wooden_hoe", "stone_hoe",
+             "wooden_sword", "stone_sword", "furnace", "iron_pickaxe",
+             "iron_axe", "iron_shovel", "iron_sword", "bucket", "shield"}
+LEAVES = {"leaves", "leaves2"}
+REACH = 3.5          # 挖的距离：样本局 4.05m 能挖断；站远一点免得钻进树冠
+LEASH = 30.0         # 离出生点超过这个距离就先回撤
+
+# ---- 视觉方向 ----
+FOV_HALF = 35.0      # 水平半视角（度）：画面最左/最右约等于 ±35°
+REASK_STEPS = 8      # v3.0：每 8 步重问一次（token 不计分，宁可多问）
+REASK_MAX = 12       # v3.0：最多复核 12 次（配合 max_calls=40）
+S1_WALK_MAX = 120    # S1 单次连续走路上限（约 26 米）
+S1_TOTAL_MAX = 200   # S1 累计上限，超过才回 S0
+# 搜索波段：仰 30° / 水平 / 俯 20°；正数=低头，负数=抬头
+SEARCH_BANDS = (-30, 0, 20)
+VERT_PITCH = {"up": -30, "level": 0, "down": 20}
+# LOOK 环视：仰 30° + 平视，每档转满 24 步 = 360°（之前 12 步只扫了半圈）
+LOOK_BANDS = (-30, 0)
+# 近距离抬头补扫：树就在 2~3 米外、树冠离地 3 格时，仰 30° 会从树冠底下穿过去
+CLOSEUP_BANDS = (-60, -45)
+CLOSEUP_TURNS = 12
+LOOK_TURNS = 24
+BEACON_COOLDOWN = 60 # LOOK/扫描无果后，这么久内不再被树叶信标带走
+NAV_STOP = 2.5       # 走到离树叶信标这么近，先打树叶再看树干
+LEAF_NEAR = 3.0      # 准心打到这么近的树叶 → 优先清掉
+LOCK_DIST = 6.0      # 准心命中 6 米内的树干才锁定，避免远处乱锁
+# ---- 由模型回答估算目标点，之后按坐标走近（不再盯着同一个方向死走）----
+SIZE_DIST = {"near": 5.0, "mid": 12.0, "far": 20.0}   # 由「大小」粗估距离（米）
+EST_STOP = 2.5       # 走到估算点这个距离就算到，停下来环视
+WP_REPLACE_DEG = 25  # 新回答和旧目标点偏差超过这个角度才换点，避免点跟着人跑
+WP_BUDGET = 1.5      # 朝估算点最多走「估计距离 × 1.5」，走完就停下环视
+WALK_PITCH_MAX = 15  # 走路最多低头 15°，不许抬头（抬头准心打天空，什么都探测不到）
+NOSEE_STEPS = 90     # 连续这么多步准心什么都没打到 → 就地扫一圈再走
+NO_HIT = {"none_in_range", "none", "air"}   # 环境在「射线没打到任何方块」时给的占位名
+# ---- 三角定位：两次以上不同位置的视线求交，估算树的地面坐标 ----
+TRI_MIN_BASE = 6.0   # 两次观察的基线至少 6 米，否则求交不稳定
+TRI_MIN_DEG = 15.0   # 两条射线夹角至少 15°，直线接近时几乎平行 → 无解
+TRI_MAX_DIST = 45.0  # 交点超过这个距离认为是噪声放大，丢弃
+TRI_MAX_RESID = 0.25 # 交点离每条射线的偏差 ≤ 距离的 25%，否则说明射线互相矛盾
+# ---- 专注：破坏/清障/挖台阶期间屏蔽一切其他触发，直到动作完成 ----
+FOCUS_PHASES = ("S3", "CLEAR", "STAIR")
+FOCUS_LOCK = 60      # 进入专注时给的上限步数，防止死循环
+# ---- 丢失重捕：贴太近看不到时，退几步再看 ----
+BACK_STEPS = 6       # 后退 6 步 ≈ 1.3 米
+BACK_MAX = 2         # 一局最多重捕 2 轮
+# ---- 距离估短：全程没命中过任何方块时，沿原方位再推 10 米（模型把远处的树说成「近」）----
+EXTEND_M = 10.0
+EXTEND_MAX = 2
+
+# ============ v3.0 · 木制合成 ============
+# 决策频率：token 不计分、也不计环境步，所以「多问模型」在效率分上是免费的；
+# 这里把复核周期从 30 步压到 8 步，用 token 换成功率。
+NEED_LOGS = 4                 # 木制全套 + 备一张带到矿井的工作台 = 4 个原木
+CRAFT_INDEX = {               # 官方 action_items.json 的 craft_smelt_items 编号
+    "planks": 29, "stick": 41, "crafting_table": 7,
+    "wooden_pickaxe": 219, "stone_pickaxe": 207,
+    "furnace": 119, "iron_ingot": 239,
+}
+CRAFT_COOLDOWN = 3            # 发一次合成后等几步再读背包
+PLACE_COOLDOWN = 3            # 放置工作台后等几步再看 nearby_tools
+CRAFT_RETRY_MAX = 6           # 同一目标连续无进展几次就放弃
+TABLES_WANTED = 2             # 工作台做 2 张：1 张地面用，1 张带到矿井下用
+                              # （实测：只做 1 张时，挖到地下 5 格后 table 超出范围，
+                              #   stone_pickaxe 的 craft[207] 连发几十次全部无效）
+PLACE_PITCH = 50              # 放置前先低头 50°，让准心落在脚前地面的顶面
+PLACE_REACH = 3.0             # 准心命中不超过这个距离才认为「可放置」
+PICK_MAX = 40                 # PICK 阶段总步数上限，防止追着掉落点无限游走
+S2_MAX = 60                   # 对准阶段步数上限，防止看得见够不到时无限前进
+S3_MAX = 60                   # 挖掘阶段「够不到就走近」的步数上限
+
+# ============ 下挖参数 ============
+DIG_MAX = 500                 # 下挖步数上限，防止无限挖
+STONE_NEED = 3                # 石镐：3 圆石
+FURNACE_NEED = 8              # 熔炉：8 圆石
+
+# ---------- 第三种下矿法 · PAIR（两格交界下挖法，用户方案 2026-11-11）----------
+# 与另两种的关系（三种并存，互不覆盖）：
+#   dig_vertical = 1 格竖井，低头挖正下方，靠「挖掉就掉」下降（存档）
+#   dig_alt      = 交替挖相邻格，目标格靠 floor(y)−1 推算（会打偏，存档）
+#   dig_pair     = 站位跨两格 + 目标格全部由准心实际命中确定（当前主路径）
+PAIR_TARGET_FRAC = 0.0   # 「两格交界」那一轴的坐标小数部分：0.0 = 方块边界（人跨两格）
+PAIR_CENTER_FRAC = 0.5   # 另一轴要落在格中心：这样 AABB 只跨两列 × 一列，井恰好 2 格宽
+                         # （若两轴都在 .0 上，人就跨 4 格，得挖 4 格才掉 —— 自检台实测）
+PAIR_ALIGN_TOL = 0.16    # 对齐容差（格）：一次平移 0.216，取 0.16 可收敛不震荡
+PAIR_ALIGN_MAX = 16      # 对齐最多走多少步；超了就直接开挖（并打日志说明）
+PAIR_DROP_RETRY = 3      # 「两格都空了却没下落」最多重对齐几次，超了停手（不瞎挖第三列）
+PAIR_DOWN_PITCH = 90     # 「看脚下」的俯仰绝对角（低头 90° 时准心读数 = 眼高 1.62）
+PAIR_SIDE_PITCH = 90     # 挖邻列时从 90° 起步，逐步抬头直到准心离开本列
+PAIR_SIDE_MIN_PITCH = 45 # 抬头到它仍在本列 → 邻列不可达，停手（不瞎挖）
+PAIR_MINE_MAX = 40       # 单个方块最多攻击步数
+PAIR_SETTLE = 10         # 挖完 / 待落地的观察步数上限
+PAIR_MAX_STEPS = 1400    # PAIR 单次下挖的步数上限（与旧模块的 DIG_MAX 分开）
+                         # 实测每层约 55~70 步、11 个圆石约需 800 步，DIG_MAX=500 会提前停
+
+# ============ 感知参数：全向扫描的采样网格 ============
+# 依据：行走模块设计.md §5 L2（pitch 45° 下视反解前方地面高度 g = EYE_H − d/√2）
+# 一条射线只给一个点，但「射线命中格之前经过的格都是空气」，
+# 所以 4 个方向 × 2 个俯仰 = 8 条射线就能反推出身边一小块格网。
+EYE_H = 1.62                  # 眼高（实测：低头 90° 时准心读数 = 1.620）
+SCAN_DYAWS = (0, 6, 12, 18)   # yaw 偏移（动作格，1 格 = 15°）：0° / 90° / 180° / 270°
+SCAN_PITCHES = (45, 75)       # 俯仰角（度，正 = 低头）
+SCAN_STEPS = len(SCAN_DYAWS) * len(SCAN_PITCHES)   # 8 条射线 = 8 步
+
+# ---- 一格障碍跳跃（常数取自 probes/agent-walkprobe 的实测值）----
+ATTACHED_D = 0.8     # 准心距离 < 它 = 贴住两格以上的高障碍
+JUMP_STEPS = 8       # 起跳后观察 8 步：第 2~3 步到顶，第 8 步落地
+Y_GAIN = 1.0         # y 净增 ≥1 格才算真的上了一格
+JUMP_FORWARD = [1, 0, 1, 12, 12, 0, 0, 0]    # 前进 + 起跳（下标2=1）
+WALK_PHASES = ("S1", "NAV", "RET", "S2")       # 这些阶段做受阻判定（S2 也要，树可能在高台上）
+PUSH_STEPS = 8       # 准心没有实体障碍时，先沿原路线再走几步才判定
+
+# ---- 挖台阶（STAIR）：把 2 格墙削成 1 格，不是爬山技能 ----
+STAIR_MAX = 4        # 一局最多挖几组
+STAIR_BREAK = 40     # 单个方块最多打 40 步（泥土徒手约 15 步，留足余量）
+
+# 可直接穿过的方块：射线打到它们时不算「贴脸障碍」。
+# 注意名字差别：grass=草丛（可穿过），grass_block=草方块（实体地面，不能剔除）。
+PASSABLE = {"tallgrass", "grass", "double_plant", "yellow_flower", "red_flower",
+            "brown_mushroom", "red_mushroom", "sapling", "deadbush", "vine",
+            "snow_layer", "plant", "waterlily", "reeds", "cactus"}
+
+# 不能作为「放置面」的方块：植物 / 花草 / 藤蔓 / 甘蔗 / 仙人掌 / 睡莲 / 雪层。
+# 它们可被穿过、也撑不住方块 —— 往它们身上放工作台必定失败
+# （实测：面=plant@0.91m 连试 6 次全部失败）。
+NOT_PLACE_ON = set(PASSABLE) | {"torch", "fire", "air"}
+
+# 同一份知识要同时给模型和本地闭合判定，避免"模型以为能放、本地放不下"。
+SOLID_RULE = ("注意：草、花、高草、蘑菇、藤蔓、甘蔗、仙人掌、睡莲、雪层这类方块是"
+              "「非实体、可穿过」的，不能作为放置方块的支撑面；判断能否站人 / 能否放置时，"
+              "必须以石头、泥土、沙子、木头等实体方块为准。")
+
+NOOP = [0, 0, 0, 12, 12, 0, 0, 0]
+FORWARD = [1, 0, 0, 12, 12, 0, 0, 0]
+
+# ============ 脱困（用户 2026-11-11 决定：先整段交给 API）============
+# 背景：本地 start_escape() 只会「右转 30°」，卡在 0.35 m 的泥土前会原地转圈
+# （实测一局 61% 的步数都在扫视/转身，3500 步只砍到 2 个原木）。
+# 现在改成：本地只负责给出「卡住了」这个事实，选什么动作由模型决定。
+ESCAPE_PROMPT = """你在 Minecraft 里被方块卡住了，现在要脱困。
+看这张第一人称截图，只输出一个 JSON，不要解释：
+{"id": 5}
+可选动作（id）：
+0 前进
+1 后退
+2 左移
+3 右移
+4 原地跳
+5 前进+跳
+6 后退+跳
+7 左移+跳
+8 右移+跳
+9 挖掉准心正对的方块
+10 右转 90°
+11 左转 90°
+规则：
+- 准心正对着一格挡路的方块（画面中央有明显的方块面）→ 优先选 9，其次选 5。
+- 前方是一格高差/台阶 → 选 5。
+- 前方是高处或悬空 → 选 1 后退，再考虑 10/11 换方向。
+- 不要连续三次选同一个动作。
+只输出 JSON，例如 {"id": 5}"""
+
+# id → 8 整数动作
+ESCAPE_ACTIONS = {
+    0: [1, 0, 0, 12, 12, 0, 0, 0],
+    1: [2, 0, 0, 12, 12, 0, 0, 0],
+    2: [0, 1, 0, 12, 12, 0, 0, 0],
+    3: [0, 2, 0, 12, 12, 0, 0, 0],
+    4: [0, 0, 1, 12, 12, 0, 0, 0],
+    5: [1, 0, 1, 12, 12, 0, 0, 0],
+    6: [2, 0, 1, 12, 12, 0, 0, 0],
+    7: [0, 1, 1, 12, 12, 0, 0, 0],
+    8: [0, 2, 1, 12, 12, 0, 0, 0],
+    9: [0, 0, 0, 12, 12, 3, 0, 0],
+    10: [0, 0, 0, 12, 18, 0, 0, 0],
+    11: [0, 0, 0, 12, 6, 0, 0, 0],
+}
+ESCAPE_STEPS = 8      # 选中一个动作后连做几步，再交回主循环
+ESCAPE_MINE_STEPS = 26  # 「挖掘」要够挖掉一格（草/泥土徒手约 15~20 tick）
+ESCAPE_MAX_ASKS = 8   # 一局最多问几次（防止把 token 预算烧在脱困上）
+
+DISCOVER_PROMPT = """你在 Minecraft 里找树（树干=棕色或白色的木头方块，树冠=绿色叶子）。
+看这张第一人称截图，只输出一个 JSON，不要解释：
+{"tree": true, "x": -1.0, "vertical": "up", "size": "near"}
+规则：
+- tree：画面里有没有树（只看树冠轮廓也算有）。
+- x：树干中心相对画面中心的水平位置，最左 -1，正中 0，最右 +1。
+- vertical：树干在画面中线以上填 up，中线附近 level，中线以下 down。
+- size：near（树干占画面高度 1/3 以上）/ mid（树干完整）/ far（只有小轮廓）。
+只输出 JSON，例如 {"tree": true, "x": -0.4, "vertical": "up", "size": "mid"}"""
+# 把「非实体方块不能当放置面」这条规则也告诉模型，保持模型认知与本地判定一致
+DISCOVER_PROMPT = DISCOVER_PROMPT + "\n" + SOLID_RULE
+
+
+class EnvPerception:
+    """局部环境感知模块（独立，可被挖掘 / 行走 / 恢复各层调用）。
+
+    设计定论（用户 2026-11-11）：感知是**为寻路控制服务**的，不塞进下挖循环。
+    挖掘只在开挖前调一次 start_scan()；之后每降一格只做一次 probe() 廉价检查。
+
+    两种感知粒度：
+      · 全向扫描 scan_step()：4 方向 × 2 俯仰 = 8 条射线 = 8 步，得到 env_map 格网
+      · 单次探测 probe()      ：1 条 45° 前方射线，用距离反解地面高度 g（1~2 步）
+
+    核心公式（来自 行走模块设计.md §5-L2）：
+        g = EYE_H − d / √2          # 前方地面高度（相对脚下）
+        g ≈ +1.3 墙    +1.0 一格台阶    0 平地    −1.2 一格下坡    −4 断崖
+    目标格坐标：
+        ty = floor(cy + g) − 1      # 方块 y 的顶面是 y+1，所以可挖块比顶面低 1
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.env_map = {}       # {(bx,by,bz): 方块名}
+        self.base_yaw = None    # 扫描基准朝向（None = 需要重开扫描）
+        self.idx = 0            # 当前采样序号
+        self.pending = False    # 上一步发了转向，这一步该记录读数
+        self.last = None        # 上一步的采样方向 (dyaw, pitch)
+        self.front_d = None     # 45° 前方射线的距离
+        self.front_name = None  # 45° 前方命中的方块名
+
+    # ---------- 纯数学 ----------
+    @staticmethod
+    def g_of(d):
+        """g = EYE_H − d/√2；d 为 45° 下视射线的命中距离。"""
+        if not d:
+            return None
+        return EYE_H - float(d) / math.sqrt(2)
+
+    @classmethod
+    def terrain_of(cls, d):
+        """把距离翻译成地形类别（阈值取自 §5-L2 的对照表）。"""
+        g = cls.g_of(d)
+        if g is None:
+            return "void"
+        if g > 1.5:
+            return "wall"
+        if g > 0.7:
+            return "step"
+        if g > -0.6:
+            return "flat"
+        if g > -3.0:
+            return "slope"
+        return "cliff"
+
+    @staticmethod
+    def below_block(observation):
+        """脚下那一格的方块坐标（事实，不含任何决策）。"""
+        px, py, pz = observation["position"]
+        return (int(math.floor(px)), int(math.floor(py)) - 1, int(math.floor(pz)))
+
+    @staticmethod
+    def target_from_g(observation, g):
+        """由 g 算出「前下方那一格」的方块坐标。"""
+        px, py, pz = observation["position"]
+        cx, cy, cz = int(math.floor(px)), int(math.floor(py)), int(math.floor(pz))
+        yaw = math.radians(observation["orientation"]["yaw"])
+        fx, fz = -math.sin(yaw), math.cos(yaw)
+        return (cx + int(round(fx)), int(math.floor(cy + g)) - 1, cz + int(round(fz)))
+
+    @staticmethod
+    def aim_at(observation, bx, by, bz):
+        """由目标格坐标算出对准它需要的 (yaw_bins, pitch_bins)。"""
+        px, py, pz = observation["position"]
+        eye = py + EYE_H
+        dx = (bx + 0.5) - px
+        dz = (bz + 0.5) - pz
+        horiz = math.hypot(dx, dz)
+        want_yaw = math.degrees(math.atan2(-dx, dz)) % 360
+        want_pitch = math.degrees(math.atan2(eye - (by + 0.5), max(0.3, horiz)))
+        cur = observation["orientation"]
+        dyaw = (want_yaw - cur["yaw"] + 540) % 360 - 180
+        yb = max(-12, min(12, int(round(dyaw / 15))))
+        pb = max(0, min(24, 12 + int(round((want_pitch - cur["pitch"]) / 15))))
+        return yb, pb
+
+    @staticmethod
+    def pitch_action(observation, target_deg):
+        """把俯仰调到绝对角度 target_deg（正 = 低头）。"""
+        cur = observation["orientation"]["pitch"]
+        return max(0, min(24, 12 + int(round((target_deg - cur) / 15))))
+
+    # ---------- 全向扫描 ----------
+    def start_scan(self):
+        self.base_yaw = None
+        self.idx = 0
+        self.pending = False
+        self.env_map = {}
+
+    def record(self, observation):
+        """把当前准心射线写进格网（只记实心命中格）。"""
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        bx, by, bz = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                      hit.get("traced_block_z"))
+        if name is None or name in NO_HIT or bx is None:
+            return None
+        key = (int(bx), int(by), int(bz))
+        self.env_map[key] = name
+        return key
+
+    def scan_step(self, observation):
+        """返回下一步要发的动作；扫描结束时返回 None。"""
+        if self.base_yaw is None:
+            self.base_yaw = observation["orientation"]["yaw"]
+            self.idx = 0
+            self.pending = False
+            self.env_map = {}
+        if self.pending:
+            self.record(observation)
+            if self.last == (0, SCAN_PITCHES[0]):
+                front = observation.get("crosshair_hit") or {}
+                self.front_d = front.get("block_distance")
+                self.front_name = front.get("block_name")
+            self.pending = False
+        if self.idx >= SCAN_STEPS:
+            return None
+        d = SCAN_DYAWS[self.idx // len(SCAN_PITCHES)]
+        p = SCAN_PITCHES[self.idx % len(SCAN_PITCHES)]
+        self.idx += 1
+        want_yaw = (self.base_yaw + d * 15) % 360
+        cur = observation["orientation"]
+        dyaw = (want_yaw - cur["yaw"] + 540) % 360 - 180
+        yb = max(-12, min(12, int(round(dyaw / 15))))
+        pb = self.pitch_action(observation, p)
+        self.pending = True
+        self.last = (d, p)
+        return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+
+    # ---------- 单次廉价探测 ----------
+    def probe_step(self, observation):
+        """把俯仰压到 45° 并读前方距离。返回动作；已就位则返回 None 表示可以读 g。"""
+        pb = self.pitch_action(observation, SCAN_PITCHES[0])
+        if pb != 12:
+            return [0, 0, 0, pb, 12, 0, 0, 0]
+        front = observation.get("crosshair_hit") or {}
+        self.front_d = front.get("block_distance")
+        self.front_name = front.get("block_name")
+        return None
+
+    def summary(self):
+        return (f"格网{len(self.env_map)}格 front={self.front_name}"
+                f"@{self.front_d} g={self.g_of(self.front_d)}")
+
+
+class Agent:
+    # ---------- 框架接口 ----------
+    def configure(self, config):
+        settings = config["agent"]
+        self.client = ModelClient(config=config,
+                                  max_output_tokens=settings.get("max_output_tokens", 64))
+        self.max_asks = settings.get("max_asks", 3)    # S0 最多问几次
+        self.max_calls = settings.get("max_calls", 8)  # 全局硬上限
+
+    def reset(self, goal):
+        self.goal = goal
+        self.phase = "S0"
+        self.step = 0
+        self.calls = 0
+        self.asks = 0
+        self.reasks = 0             # S1 途中重问次数
+        self.target = None          # (x, y, z) 锁定的树干方块
+        self.waypoint = None        # (x, z) 树叶信标
+        self.walk = 0               # 当前阶段已前进步数（软上限）
+        self.s1_total = 0           # S1 累计步数（硬上限，防止原地绕圈）
+        self.reask = 0              # 距上次问方向走了几步
+        self.stuck = 0              # 连续「6 步几乎没动」的次数
+        self.attack = 0             # S3 已攻击步数
+        self.look_band = 0          # LOOK 当前波段
+        self.look_turn = -1         # LOOK 当前波段剩余步数（-1 = 需要调俯仰）
+        self.jump_step = 0          # JUMP 已起跳步数
+        self.jump_y0 = 0.0          # 起跳时的 y
+        self.prev_phase = "S1"      # 跳跃/挖台阶结束后回到的阶段
+        self.escapes = 0            # 连续脱困次数
+        self.esc_left = 0           # 脱困动作还要执行几步
+        self.esc_action = None      # 模型选中的脱困动作
+        self.esc_id = None          # 模型选中的动作 id（日志用）
+        self.esc_asks = 0           # 本局已问过几次脱困
+        self.esc_start = None       # 本次脱困动作执行前的状态
+        self.esc_last = None        # 上一次脱困动作的结果（喂回模型）
+        self.push = 0               # 判定不出实体障碍时，硬走的步数
+        self.clear_step = 0         # CLEAR 连击步数
+        self.clears = 0             # CLEAR 已清掉几片树叶
+        self.pick_wait = 0          # PICK 等待步数
+        self.sweep = 0              # SWEEP 当前波段已转步数
+        self.sweep_band = 0         # SWEEP 当前波段
+        self.band_idx = 1           # 走路时的俯仰波段序号（默认水平）
+        self.pitch_target = 0       # 走路时保持的俯仰角（度，正=低头）
+        self.tree_seen = False      # 最近一次问模型：画面里有树
+        self.vert_hint = "level"    # 最近一次问模型：树在上/平/下
+        self.digs = 0               # STAIR 已挖了几组台阶
+        self.stair_attack = 0       # STAIR 当前这组挖了几步
+        self.beacon_cool = 0        # 树叶信标冷却（>0 时不触发 NAV）
+        self.miss = 0               # 复核连续「没树」的次数
+        self.tree_wp = None         # 由模型回答换算出的目标点 (x, z)，走到就环视
+        self.wp_left = 0.0          # 朝这个点还允许走多少米（估计距离 × 1.5）
+        self.nohit = 0              # 连续多少步准心什么都没打到
+        self.samples = []           # [(px, pz, 视线方位角)] 供三角定位
+        self.reask_gap = REASK_STEPS  # 自适应复核周期：30 → 20 → 15
+        self.last_beam = None       # 上次回答的绝对视线方位（比 x 更稳，转身不影响）
+        self.reached_wp = False     # 刚走到临时点（用于「贴太近丢失」判断）
+        self.back = 0               # BACK 剩余后退步数
+        self.backoffs = 0           # 已重捕几次
+        self.closeup = False        # LOOK 是否已进入「贴脸仰视 60°/45°」补扫
+        self.extends = 0            # 已沿原方位延长几次
+        self.ever_hit = False       # 本局是否命中过木头/树叶（用来区分「贴太近」和「距离估短」）
+        self.focus = 0              # >0 = 专注模式剩余步数，期间不响应任何其他触发
+        self.reaim = 0              # S3 准心滑开后重新对准的步数
+        self.pos_hist = []          # [(x,z), ...] 最近若干步
+        # ---- v3.0 合成状态 ----
+        self.craft_target = None    # 当前要合成的物品名
+        self.craft_wait = 0         # 合成/放置后的冷却步数
+        self.craft_tries = 0        # 同一目标连续尝试次数
+        self.placed_table = False   # 是否已有可用的工作台
+        self.tables_made = 0        # 已合成过几张工作台（用于备第二张）
+        self.place_pending = False  # 已发放置动作，下一步核对是否真的放下去
+        self.tables_before = 0      # 放置前背包里工作台的数量
+        self.place_fail = 0         # 放置失败次数
+        self.place_strafe = 0       # 放置失败后要平移的剩余步数（把身体挪开腾出格子）
+        self.dig_face = 0           # 交替挖矿：0=原朝向，1=反朝向（A/B 两列互换）
+        self.dig_base_h = None      # 交替挖矿的基准朝向
+        self.dig_move_try = 0       # MOVE 阶段"没落下去"的重试次数
+        self.alt_last_y = None      # 交替挖矿：上一步的 y（用于判断是否已落地）
+        self.alt_stable = 0         # 交替挖矿：y 连续不变的步数
+        self.alt_wait = 0           # 交替挖矿：等落地的剩余步数上限
+        self.dig_turn_sign = 1      # 交替挖矿：本轮转向 ±90° 的方向
+        self.turned_round = False   # 交替挖矿：本轮是否已转过
+        self.widened = False        # 是否已在地下挖开侧壁（两格宽）
+        self.wide_stage = "aim"     # WIDEN 子状态：aim / mine
+        self.wide_target = None     # WIDEN 目标格
+        self.wood_cool_until = 0    # 这步之前不锁定树干（防止 S0↔S2 空转）
+        self.pick_logs0 = 0         # 进入 PICK 时的原木数量（用于判断是否捡到）
+        self.place_probe = 0        # 放置前微调位置的尝试次数
+        # ---- 下挖（DIG）----
+        self.dig_steps = 0          # DIG 已消耗步数
+        self.dig_probe = 0          # DIG 是否打印过首帧
+        self.dig_failed = False     # DIG 失败过就不再自动重入（防止 S0↔DIG 死循环）
+        self.dig_y0 = None          # 上一层的 y，用于判断「挖了有没有真的下去」
+        self.dig_march = 0          # 结算阶段还需前进几步
+        self.dig_stage = "CHECK"    # CHECK / READ / MINE / SETTLE
+        self.dig_target = None      # 当前目标格 (bx,by,bz)
+        self.dig_target_name = None # 目标格方块名（判断是否非实体，如草丛）
+        # ---- PAIR（第三种下矿法：两格交界下挖）----
+        self.pair_stage = "ALIGN"   # ALIGN / LOOK / MINE / CHECK / SIDE_TURN /
+                                    # SIDE_SWEEP / MINE_SIDE / DROP
+        self.pair_align = 0         # 对齐已平移步数
+        self.pair_side = 1          # 保留字段：邻列朝向由 pair_other_col() 按几何反算，不用它
+        self.pair_mine = 0          # 当前方块已攻击步数
+        self.pair_wait = 0          # 待落地观察步数
+        self.pair_last_y = None     # 待落地前的 y
+        self.pair_pitch_deg = 90    # SIDE_SWEEP 当前俯仰绝对角
+        self.pair_retry = 0         # 「两格都空了却没下落」的累计次数
+        self.pair_layer_y = None    # 本层开挖前的 y（判断是否真的下降了一层）
+        self.pair_slot_y = None     # 本列正在挖的那一层的 y（邻列要以它为基准比高低）
+        # ---- 工作台事务（井里放 → 合成 → 拆 → 复位）----
+        self.tbl_stage = None       # None / ALIGN / FACE / AIM / PLACE / VERIFY / BREAK / RESTORE
+        self.tbl_axis = 0           # 交界所在的轴：0=x，1=z
+        self.tbl_a = None           # 人站的那一格（列坐标）
+        self.tbl_b = None           # 放工作台的那一格（列坐标，紧邻 a）
+        self.tbl_floor_y = None     # b 格下方地面块的 y
+        self.tbl_home = None        # 原位 (px, pz) —— 复位用
+        self.tbl_home_yaw = None    # 原朝向
+        self.tbl_tries = 0          # 放置尝试次数
+        self.tbl_mine = 0           # 为放工作台先挖空 b 格的动作步数
+        self.tbl_side = -1          # 邻格先取 a-1；放不下时翻成 a+1 再试
+        self.tbl_break = 0          # 拆工作台已攻击步数
+        self.tbl_restore = 0        # 复位平移已走步数
+        self.tbl_stuck = 0          # 站不到 a 格中心时残差连续不变的次数
+        self.tbl_last_gap = None    # 上一步的站位残差
+        self.tbl_fail = 0           # 事务失败次数（对齐失败 / 放置无效）
+        self.table_gave_up = False  # 事务连续失败后不再尝试（防止无限重试）
+        self.table_pos = None       # 已放置工作台的方块坐标（合成前要对准它）
+        self.need_teardown = False  # 工作台放在井里，合成完必须拆掉（否则堵住下挖）
+        self.pair_base_yaw = None   # 基准朝向（轴线按它定义，每层摆回它）
+        self.pair_target = None     # 当前目标格（一律取自准心 traced_block）
+        self.perc = EnvPerception()   # 独立感知模块：只给事实，不做决策
+        self.spawn = None
+        self.done = False
+
+    # ---------- 主循环：环境每步调用一次 ----------
+    def act(self, observation):
+        self.step += 1
+        pos = observation["position"]
+        self.pos_hist.append((pos[0], pos[2]))
+        if len(self.pos_hist) > 8:
+            self.pos_hist.pop(0)
+        if self.spawn is None:
+            self.spawn = (pos[0], pos[2])
+
+        if self.done:
+            return list(NOOP)
+        # v3.3：迷你规划层。挖矿类阶段自己管自己的退出，其余阶段每步都由背包重新决定。
+        if self.phase not in ("DIG", "PAIR", "TABLE"):
+            auto = self.auto_phase(observation)
+            if auto is not None and auto != self.phase:
+                print(f"[NAV] step={self.step} 规划 → {auto}", flush=True)
+                self.phase = auto
+                if auto in ("DIG", "PAIR"):
+                    self.dig_steps, self.dig_probe = 0, 0
+                    # 离开地面去挖矿：地面那张工作台已够不到，改用背包里那张备用的
+                    self.placed_table = False
+
+        hit = observation.get("crosshair_hit") or {}
+        if hit.get("block_name") in WOODS or hit.get("block_name") in LEAVES:
+            self.ever_hit = True
+        # 准心命中过工作台 → 以后合成前就能用坐标精确对准它（最可靠的坐标来源）
+        if hit.get("block_name") == "crafting_table":
+            self.table_pos = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                              hit.get("traced_block_z"))
+        active = self.phase in ("S0", "S1", "NAV", "LOOK", "SWEEP")
+        if self.beacon_cool > 0:
+            self.beacon_cool -= 1
+
+        # ---- 专注模式：破坏 / 清障 / 挖台阶期间屏蔽所有其他触发，先把手上的事做完 ----
+        # 以后加合成（CRAFT）只要把阶段名加进 FOCUS_PHASES 即可
+        if self.phase in FOCUS_PHASES and self.focus > 0:
+            self.focus -= 1
+            return {"S3": self.s3, "CLEAR": self.clear, "STAIR": self.stair}[self.phase](observation)
+        if self.phase not in FOCUS_PHASES:
+            self.focus = 0
+        if self.phase != "LOOK":
+            self.closeup = False          # 每次重新进入 LOOK 都从常规两档开始
+
+        # 「瞎走」计时：准心连续长时间什么都没打到，说明方向或地形不对
+        name_now = hit.get("block_name")
+        if name_now is None or name_now in PASSABLE or name_now in NO_HIT:
+            self.nohit += 1
+        else:
+            self.nohit = 0
+
+        # 命中树干：锁坐标（挖的过程中不重锁，避免目标乱跳）
+        if active and self.is_wood(observation) and self.step >= self.wood_cool_until:
+            self.lock(observation)
+        # 命中树叶：当信标，走到树冠跟前再环视找树干（冷却期内不触发）
+        elif self.phase in ("S0", "S1") and self.beacon_cool == 0 \
+                and hit.get("block_name") in LEAVES \
+                and hit.get("block_distance", 99) <= 10:
+            self.waypoint = (hit["traced_block_x"], hit["traced_block_z"])
+            self.reached_wp = False
+            self.phase, self.look_band, self.look_turn = "NAV", 0, -1
+            print(f"[NAV] step={self.step} 树叶信标 {self.waypoint}", flush=True)
+
+        # 树叶挡脸：不管在 NAV 还是 LOOK，先打掉再看（v1.1 的 CLEAR 前置）
+        if self.phase in ("NAV", "LOOK") and hit.get("block_name") in LEAVES \
+                and hit.get("block_distance", 99) <= LEAF_NEAR:
+            self.phase, self.clear_step = "CLEAR", 0
+            self.focus = FOCUS_LOCK
+            print(f"[NAV] step={self.step} 树叶挡脸→先清树叶", flush=True)
+            return self.clear(observation)
+
+        # 别跑丢：离出生点太远先回家
+        if self.phase in ("S0", "S1", "NAV", "LOOK", "SWEEP", "S2") and \
+                math.hypot(pos[0] - self.spawn[0], pos[2] - self.spawn[1]) > LEASH:
+            self.phase = "RET"
+            print(f"[NAV] step={self.step} 超距离 → 回撤", flush=True)
+
+        # 受阻处理：一格台阶就跳，两格墙看情况挖台阶或转身
+        # 受阻处理：一格台阶就跳，两格墙看情况挖台阶或转身。
+        # 注意：只有在「已经够得着挖」的时候才让位于挖掘；
+        # 否则准心虽然指着树、人却卡在坡下走不动，脱困永远不触发（实测 S0↔S2 死循环）。
+        if (self.phase in WALK_PHASES and self.blocked()
+                and not (self.is_wood(observation)
+                         and (hit.get("block_distance") or 99) <= REACH)):
+            self.stuck = 0
+            return self.start_escape(observation)
+
+        # 走路阶段瞎走太久：别硬走 26 米，就地扫一圈（3 档 × 12 步）
+        if self.phase == "S1" and self.nohit >= NOSEE_STEPS:
+            self.nohit, self.tree_wp = 0, None
+            self.phase, self.sweep, self.sweep_band = "SWEEP", 0, 0
+            print(f"[NAV] step={self.step} 连续 {NOSEE_STEPS} 步准心无命中 → 就地扫描", flush=True)
+            return self.sweep_scan(observation)
+
+        handler = {"S0": self.s0, "S1": self.s1, "NAV": self.nav, "LOOK": self.look,
+                   "S2": self.s2, "S3": self.s3, "PICK": self.pick, "RET": self.ret,
+                   "CLEAR": self.clear, "JUMP": self.jump, "SWEEP": self.sweep_scan,
+                   "STAIR": self.stair, "BACK": self.back_off, "CRAFT": self.craft,
+                   "DIG": self.dig_alt, "WIDEN": self.widen,
+                   "PAIR": self.dig_pair, "TABLE": self.table_task,
+                   "ESCAPE": self.escape_ask}[self.phase]
+        # 硬约束：任何阶段内部异常都不能打死整局（框架不接 act 的异常）。
+        # 出错就记下来、退回 S0、发 NOOP 继续跑。
+        try:
+            return handler(observation)
+        except Exception as exc:                      # noqa: BLE001
+            print(f"[NAV] step={self.step} 阶段 {self.phase} 异常 "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+            self.phase, self.focus = "S0", 0
+            return list(NOOP)
+        return handler(observation)
+
+    # ---------- S0 发现 ----------
+    def s0(self, observation):
+        if self.calls >= self.max_calls or self.asks >= self.max_asks:
+            # 预算用尽：本地三档扫描（仰/平/俯），而不是盲目往前走
+            self.phase, self.sweep, self.sweep_band = "SWEEP", 0, 0
+            return self.sweep_scan(observation)
+
+        self.asks += 1
+        yaw_at = observation["orientation"]["yaw"]     # 拍图时的朝向，之后转身也不用改
+        info = self.ask_side(observation)
+        self.tree_seen, self.vert_hint = info["tree"], info["vertical"]
+        print(f"[NAV] step={self.step} S0 call#{self.calls} tree={info['tree']} "
+              f"x={info['x']:+.2f} v={info['vertical']} size={info['size']}", flush=True)
+
+        self.phase, self.walk, self.s1_total = "S1", 0, 0
+        self.reask, self.reasks = 0, 0
+
+        if not info["tree"]:
+            # 画面里没树：右转 30° 换方向，同时把俯仰换到下一个波段
+            self.band_idx = (self.band_idx + 1) % len(SEARCH_BANDS)
+            self.pitch_target = SEARCH_BANDS[self.band_idx]
+            self.tree_wp = None
+            return self.turn(2)
+
+        # v4.1：只信模型给的方位，转过去往前走（不做三角定位/距离粗估）
+        self.last_beam = self.bearing_of(observation, info, yaw_at)
+        self.tree_wp, self.wp_left = None, 0.0
+        self.pitch_target = 0
+        print(f"[NAV] step={self.step} 方位 {self.last_beam:.0f}° → 转向靠近", flush=True)
+        bins = self.beam_bins(observation)
+        return self.turn(bins) if bins else self.walk_action(observation)
+
+    def beam_bins(self, observation):
+        """由「上一次模型回答的绝对方位」算出要转几格（正=右转）。
+
+        v4.1 树阶段的全部寻路就靠这一个数：模型说树在哪个方位，转过去、往前走，
+        不再做三角定位 / 环视 / 三档扫描 / 外推 / 后退重捕那套严格判据。
+        """
+        if self.last_beam is None:
+            return 0
+        yaw = observation["orientation"]["yaw"]
+        delta = (self.last_beam - yaw + 540) % 360 - 180
+        return max(-12, min(12, int(round(delta / 15))))
+
+    def bearing_delta(self, observation, point):
+        """当前朝向与「指向该点」的夹角（度，-180~180）。正=要右转。"""
+        px, _, pz = observation["position"]
+        dx, dz = point[0] - px, point[1] - pz
+        if abs(dx) < 1e-6 and abs(dz) < 1e-6:
+            return 0.0
+        want = math.degrees(math.atan2(-dx, dz)) % 360
+        return (want - observation["orientation"]["yaw"] + 540) % 360 - 180
+
+    def estimate_tree(self, observation, info, yaw_at=None):
+        """把「画面偏移 x + 远近」换算成一个绝对点。
+
+        关键：x 是相对**拍这张图时的朝向**说的，所以方位必须用 yaw_at（应答时的朝向），
+        不能拿「现在的朝向」重算——否则每转一次身，目标点就跟着转一次。
+        转 180° 等价于 x 取反：yaw+180 + x×35 = yaw - x×35，两种写法结果相同，
+        这里统一用「绝对方位」，转身不需要额外修正。
+        """
+        px, _, pz = observation["position"]
+        yaw = observation["orientation"]["yaw"] if yaw_at is None else yaw_at
+        bearing = math.radians(yaw + info["x"] * FOV_HALF)
+        dist = SIZE_DIST.get(info["size"], 12.0)
+        point = (px - dist * math.sin(bearing), pz + dist * math.cos(bearing))
+        if self.tree_wp is None or abs(self.bearing_delta(observation, self.tree_wp)) > WP_REPLACE_DEG:
+            self.tree_wp, self.wp_left = point, max(6.0, dist * WP_BUDGET)
+        return self.tree_wp
+
+    def bearing_of(self, observation, info, yaw_at=None):
+        """这次回答对应的绝对视线方位（度）。存进样本表的就是它，转身不影响。"""
+        yaw = observation["orientation"]["yaw"] if yaw_at is None else yaw_at
+        return (yaw + info["x"] * FOV_HALF) % 360
+
+    def triangulate(self, observation, info, yaw_at=None):
+        """三角定位：把每次「看到树」时的位置 + 绝对视线方位存下来，多条射线求交。
+        直线接近时两条射线几乎平行 → 方差爆炸，所以必须有横向基线：
+        基线 <6 米或夹角 <15° 直接放弃，返回 None（交给 estimate_tree 的粗估）。"""
+        px, _, pz = observation["position"]
+        self.samples.append((px, pz, self.bearing_of(observation, info, yaw_at)))
+        if len(self.samples) > 6:
+            self.samples.pop(0)
+
+        rays = []
+        for qx, qz, bdeg in self.samples:
+            r = math.radians(bdeg)
+            rays.append((qx, qz, -math.sin(r), math.cos(r)))
+        if len(rays) < 2:
+            return None
+        # 必须存在「基线够长、夹角够大」的一对射线，否则交点被推到无穷远
+        best = 0.0
+        for i in range(len(rays)):
+            for j in range(i + 1, len(rays)):
+                base = math.hypot(rays[i][0] - rays[j][0], rays[i][1] - rays[j][1])
+                cos = rays[i][2] * rays[j][2] + rays[i][3] * rays[j][3]
+                ang = math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+                if base < 15.0 and ang > 90.0:
+                    # 树不会瞬移：没走多远，方位不可能突变 90° 以上（模型把左右说反）
+                    return None
+                if base >= TRI_MIN_BASE:
+                    best = max(best, ang)
+        if best < TRI_MIN_DEG:
+            return None
+
+        # 最小二乘：每条射线贡献 (I - d·dᵀ)x = (I - d·dᵀ)p
+        a11 = a12 = a22 = b1 = b2 = 0.0
+        for qx, qz, dx, dz in rays:
+            m11, m12, m22 = 1 - dx * dx, -dx * dz, 1 - dz * dz
+            a11 += m11
+            a12 += m12
+            a22 += m22
+            b1 += m11 * qx + m12 * qz
+            b2 += m12 * qx + m22 * qz
+        det = a11 * a22 - a12 * a12
+        if abs(det) < 1e-4:
+            return None
+        tx = (a22 * b1 - a12 * b2) / det
+        tz = (a11 * b2 - a12 * b1) / det
+        if math.hypot(tx - px, tz - pz) > TRI_MAX_DIST:
+            return None
+        # 交点必须在每条射线的正前方：模型把「左/右」说反时，解出来的点会跳到背后
+        for qx, qz, dx, dz in rays:
+            if (tx - qx) * dx + (tz - qz) * dz <= 0:
+                return None
+            if math.hypot(tx - qx, tz - qz) < 2.0:
+                return None
+        # 残差：每条射线到交点的垂距必须足够小，否则说明模型给的方位自相矛盾
+        # （seed 43 的 5 次回答方向散布 100 多米，就是被这条挡掉的）
+        px0, pz0 = px, pz
+        d_now = math.hypot(tx - px0, tz - pz0)
+        for qx, qz, dx, dz in rays:
+            perp = abs((tx - qx) * dz - (tz - qz) * dx)
+            if perp > max(2.0, TRI_MAX_RESID * d_now):
+                return None
+        return (tx, tz)
+
+    def locate_tree(self, observation, info, yaw_at=None):
+        """优先用三角定位；不可用时退回「方向 + 猜测距离」的粗估。"""
+        tri = self.triangulate(observation, info, yaw_at)
+        if tri is not None:
+            px, _, pz = observation["position"]
+            self.tree_wp, self.wp_left = tri, max(6.0, math.hypot(tri[0] - px, tri[1] - pz) * 1.2)
+            print(f"[NAV] step={self.step} 三角定位 ({tri[0]:.1f}, {tri[1]:.1f}) "
+                  f"距 {math.hypot(tri[0]-px, tri[1]-pz):.1f}m（{len(self.samples)} 次观测）", flush=True)
+            return self.tree_wp
+        return self.estimate_tree(observation, info, yaw_at)
+
+    def back_off(self, observation):
+        """贴太近导致看不见：后退几步，回到能看到树的位置再问一次方向。"""
+        self.back -= 1
+        if self.back <= 0:
+            self.beacon_cool = BEACON_COOLDOWN
+            self.tree_wp = None
+            self.phase, self.walk = "S0", 0
+            print(f"[NAV] step={self.step} 后退完成 → 重新确认方向（重捕 {self.backoffs}/{BACK_MAX}）",
+                  flush=True)
+            return list(NOOP)
+        return [2, 0, 0, 12, 12, 0, 0, 0]        # 后退一步（下标0=2）
+
+    def extend_wp(self, observation, meters):
+        """距离被低估时：沿**上次回答的绝对方位**把目标点往前推一段，继续走。
+        与后退重捕的区别：这里全程没命中过任何方块，说明树根本不在眼前，不是贴太近。"""
+        px, _, pz = observation["position"]
+        beam = math.radians(self.last_beam if self.last_beam is not None
+                            else observation["orientation"]["yaw"])
+        self.tree_wp = (px - meters * math.sin(beam), pz + meters * math.cos(beam))
+        self.wp_left = meters * WP_BUDGET
+        self.reached_wp = False
+        print(f"[NAV] step={self.step} 全程零命中 → 沿方位 {self.last_beam if self.last_beam is not None else '?'}° "
+              f"再推 {meters:.0f} 米（{self.extends}/{EXTEND_MAX}）", flush=True)
+
+    def sweep_scan(self, observation):
+        """本地三档扫描：仰 30° → 水平 → 俯 20°，每档转 360°。
+        12 米内的树干会在转动过程中被准心扫到并自动锁定。"""
+        if self.phase != "SWEEP":
+            self.phase, self.sweep = "SWEEP", 0
+        if self.sweep >= LOOK_TURNS:              # 本波段转完 → 下一档
+            self.sweep = 0
+            self.sweep_band += 1
+        if self.sweep_band >= len(SEARCH_BANDS):
+            self.sweep_band = 0
+            self.phase, self.walk, self.s1_total = "S1", 0, 0
+            self.pitch_target = 0
+            self.beacon_cool = BEACON_COOLDOWN
+            print(f"[NAV] step={self.step} 三档扫描无果 → 继续走近（信标冷却）", flush=True)
+            return self.walk_action(observation)
+
+        self.pitch_target = SEARCH_BANDS[self.sweep_band]
+        bins = self.pitch_action(observation, self.pitch_target)
+        if bins != 12:                            # 先把俯仰调到这一档
+            return [0, 0, 0, bins, 12, 0, 0, 0]
+        self.sweep += 1
+        return self.turn(1)
+
+    def ask_side(self, observation):
+        """问模型方向。返回 {tree, x, vertical, size}。
+        兼容旧的 side 字段；模型输出坏了就退回「没树」。"""
+        image = observation.get("image_jpeg_base64") or ""
+        state = {
+            "crosshair": (observation.get("crosshair_hit") or {}).get("block_name"),
+            "yaw": observation["orientation"]["yaw"],
+            "pitch": observation["orientation"]["pitch"],
+        }
+        for _ in range(2):                        # 空响应重试 1 次
+            self.calls += 1
+            # v3.0：模型调用本身也要兜底。网络抖动 / HTTP 5xx / 空正文 / 截断
+            # 都会抛 ModelResponseError，而框架不替我们接 —— 一崩就是整局 0 分。
+            try:
+                text = self.client.chat(
+                    DISCOVER_PROMPT + "\n当前状态：" + json.dumps(state, ensure_ascii=False),
+                    images=[image] if image else ())
+            except Exception as exc:
+                print(f"[NAV] step={self.step} 模型调用失败 {type(exc).__name__}: {exc}", flush=True)
+                text = ""
+            try:
+                raw = text.strip()
+                if raw.startswith("```"):         # 模型爱套 markdown 代码块
+                    raw = raw.split("```")[1]
+                    raw = raw[4:] if raw.lower().startswith("json") else raw
+                data = json.loads(raw)
+
+                if "tree" not in data:            # 旧格式回退
+                    side = str(data.get("side", "none")).lower()
+                    info = {"tree": side != "none",
+                            "x": {"left": -0.85, "center": 0.0, "right": 0.85}.get(side, 0.0)}
+                else:
+                    info = {"tree": bool(data.get("tree")),
+                            "x": float(data.get("x", 0.0) or 0.0)}
+                vertical = str(data.get("vertical", "level")).lower()
+                size = str(data.get("size", "far")).lower()
+                info["vertical"] = vertical if vertical in VERT_PITCH else "level"
+                info["size"] = size if size in ("near", "mid", "far") else "far"
+                info["x"] = max(-1.0, min(1.0, info["x"]))
+                return info
+            except (ValueError, TypeError, AttributeError):
+                print(f"[NAV] step={self.step} S0 坏输出 {text[:40]!r}", flush=True)
+        return {"tree": False, "x": 0.0, "vertical": "level", "size": "far"}
+
+    # ---------- S1 靠近（每 12 步重问一次方向）----------
+    def s1(self, observation):
+        if self.is_wood(observation):
+            self.lock(observation)
+            return self.s2(observation)
+
+        self.s1_total += 1
+        if self.s1_total >= S1_TOTAL_MAX:         # 硬上限：走太久说明方向一直不对
+            self.s1_total, self.walk, self.phase = 0, 0, "S0"
+            print(f"[NAV] step={self.step} S1 累计 {S1_TOTAL_MAX} 步未命中 → 回 S0", flush=True)
+            return list(NOOP)
+
+        # 途中复核：走路不耽误，周期自适应 30 → 20 → 15 步（最多 REASK_MAX 次）
+        self.reask += 1
+        if self.reask >= self.reask_gap and self.calls < self.max_calls and self.reasks < REASK_MAX:
+            self.reask, self.reasks = 0, self.reasks + 1
+            yaw_at = observation["orientation"]["yaw"]     # 拍图时的朝向
+            info = self.ask_side(observation)
+            self.tree_seen, self.vert_hint = info["tree"], info["vertical"]
+            print(f"[NAV] step={self.step} S1 复核 call#{self.calls} tree={info['tree']} "
+                  f"x={info['x']:+.2f} v={info['vertical']}", flush=True)
+            if info["tree"]:
+                self.walk = 0                     # 目标还在：重置软上限
+                self.miss = 0
+                # 用**绝对方位**判断两次回答是否一致：转身不影响比较
+                beam = self.bearing_of(observation, info, yaw_at)
+                same = self.last_beam is not None and \
+                    abs((beam - self.last_beam + 540) % 360 - 180) <= 12
+                self.reask_gap = max(15, self.reask_gap - 10) if same else REASK_STEPS
+                self.last_beam = beam
+                self.tree_wp = None
+                self.pitch_target = 0
+                print(f"[NAV] step={self.step} 方位 {beam:.0f}° 下次复核 {self.reask_gap} 步",
+                      flush=True)
+            else:
+                # 复核连续说没树：不能只换俯仰波段一直走，右转 30° 换方向
+                self.miss += 1
+                if self.miss >= 2:
+                    self.miss = 0
+                    self.tree_wp = None
+                    print(f"[NAV] step={self.step} 连续 2 次复核没树 → 右转 30° 换方向", flush=True)
+                    return self.turn(2)
+                self.band_idx = (self.band_idx + 1) % len(SEARCH_BANDS)
+                self.pitch_target = SEARCH_BANDS[self.band_idx]
+
+        self.walk += 1
+        if self.walk >= S1_WALK_MAX:
+            self.walk, self.phase = 0, "S0"
+            self.tree_wp = None
+            print(f"[NAV] step={self.step} S1 {S1_WALK_MAX} 步未命中 → 回 S0", flush=True)
+            return list(NOOP)
+
+        # v4.1：朝模型给的方位走；大角度先转，小角度边走边修
+        bins = self.beam_bins(observation)
+        if abs(bins) >= 2:
+            return self.turn(bins)
+        act = self.walk_action(observation)
+        act[4] = 12 + max(-1, min(1, bins))
+        return act
+
+    # ---------- NAV 走到树叶信标 ----------
+    def nav(self, observation):
+        tx, tz = self.waypoint
+        px, _, pz = observation["position"]
+        if math.hypot(tx + 0.5 - px, tz + 0.5 - pz) <= NAV_STOP:
+            self.reached_wp = True
+            self.phase, self.look_band, self.look_turn = "LOOK", 0, -1
+            print(f"[NAV] step={self.step} 到树冠 {NAV_STOP} 米 → 环视找树干", flush=True)
+            return list(NOOP)
+        bins = self.yaw_bins_to(observation, self.waypoint)
+        if bins:
+            return self.turn(bins)
+        return list(FORWARD)
+
+    # ---------- LOOK 环视：俯 15°/30° + 仰 15°/30° ----------
+    def look(self, observation):
+        bands = CLOSEUP_BANDS if self.closeup else LOOK_BANDS
+        turns = CLOSEUP_TURNS if self.closeup else LOOK_TURNS
+        if self.look_turn < 0:                    # 正在把俯仰调到当前波段
+            bins = self.pitch_action(observation, bands[self.look_band])
+            if bins != 12:
+                return [0, 0, 0, bins, 12, 0, 0, 0]
+            self.look_turn = turns
+
+        if self.look_turn == 0:                   # 本波段扫完 → 下一档
+            self.look_band += 1
+            if self.look_band >= len(bands):
+                # 零命中 + 还没抬头补扫过 → 先在原地仰 60°/45° 再看一眼（树可能就在头顶的台阶上）
+                if not self.closeup and not self.ever_hit:
+                    self.closeup, self.look_band, self.look_turn = True, 0, -1
+                    print(f"[NAV] step={self.step} 近距离零命中 → 贴脸仰视 60°/45° 补扫", flush=True)
+                    return list(NOOP)
+                self.look_band, self.look_turn, self.closeup = 0, -1, False
+                # 刚走到目标点就看不见，分两种情况：
+                #   ① 之前命中过树叶/木头 → 是真的贴太近，后退重捕
+                #   ② 全程零命中 → 模型把远处的树说成「近」，沿原方位再推 10 米
+                if self.reached_wp and self.ever_hit and self.backoffs < BACK_MAX \
+                        and self.calls < self.max_calls:
+                    self.reached_wp = False
+                    self.backoffs += 1
+                    self.back, self.phase = BACK_STEPS, "BACK"
+                    print(f"[NAV] step={self.step} 贴太近丢失 → 后退 {BACK_STEPS} 步重捕"
+                          f"（{self.backoffs}/{BACK_MAX}）", flush=True)
+                    return list(NOOP)
+                if self.reached_wp and not self.ever_hit and self.extends < EXTEND_MAX:
+                    self.extends += 1
+                    self.extend_wp(observation, EXTEND_M)
+                    self.phase, self.walk = "S1", 0
+                    return list(NOOP)
+                self.phase, self.walk = "S0", 0
+                self.beacon_cool = BEACON_COOLDOWN   # 别马上又被同一棵树拉回 NAV
+                print(f"[NAV] step={self.step} LOOK 两档无果 → 回 S0（信标冷却 {BEACON_COOLDOWN} 步）", flush=True)
+                return list(NOOP)
+            self.look_turn = -1
+            return list(NOOP)
+
+        self.look_turn -= 1
+        return self.turn(1)
+
+    # ---------- S2 对准 ----------
+    def s2(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+
+        # 准心压到树干：以它为准（任意 log 都能完成任务）
+        if self.is_wood(observation):
+            self.target = (hit["traced_block_x"], hit["traced_block_y"], hit["traced_block_z"])
+            if hit["block_distance"] <= REACH:
+                self.phase, self.attack, self.clear_step = "S3", 0, 0
+                self.walk = 0
+                self.focus = FOCUS_LOCK           # 专注：挖断之前不理会其他触发
+                print(f"[NAV] step={self.step} S2 → S3 dist={hit['block_distance']:.2f}", flush=True)
+                return self.s3(observation)
+
+        # v3.1：超时必须在最前面。原来这段「走 60 步就回 S0」写在瞄准分支之后，
+        # 只要 bins 一直非 0 就永远走不到，于是会无限前进且不打日志
+        # （实测 seed 42 最后 200+ 步全是 [1,0,0,...]）。
+        self.walk += 1
+        if self.walk >= S2_MAX:
+            self.walk, self.phase = 0, "S0"
+            # 冷却 40 步内不再锁这棵树，否则会 S0↔S2 空转（实测 dist=3.94 反复锁）
+            self.wood_cool_until = self.step + 40
+            print(f"[NAV] step={self.step} S2 {S2_MAX} 步仍未够到 → 回 S0（冷却 40 步）", flush=True)
+            return list(NOOP)
+
+        dbins = self.yaw_bins(observation)
+        pbins = self.pitch_bins(observation)
+        if dbins != 0 or pbins != 12:
+            return self.aim(dbins, pbins)
+
+        px, _, pz = observation["position"]
+        if math.hypot(self.target[0] + 0.5 - px, self.target[2] + 0.5 - pz) <= 2.0:
+            self.reached_wp = True
+            self.phase, self.look_band, self.look_turn = "LOOK", 0, -1
+            print(f"[NAV] step={self.step} S2 到跟前没看到树干 → LOOK", flush=True)
+            return list(NOOP)
+
+        return list(FORWARD)
+
+    # ---------- S3 挖 ----------
+    def s3(self, observation):
+        # v3.0：拿到第 1 个原木不算完。够 NEED_LOGS 才去做合成，否则回去找下一棵。
+        if self.log_count(observation) >= NEED_LOGS:
+            self.phase = "CRAFT"
+            print(f"[NAV] step={self.step} 原木够了（{self.log_count(observation)}）→ 转合成",
+                  flush=True)
+            return list(NOOP)
+        # 不够就【继续砍同一棵树】，绝对不要跳回 S0：
+        # 此时准心还指着树干，回 S0 会被 act() 立刻 LOCK→S2→S3 弹回来，
+        # 形成「S0↔S3」每步两行的死循环。
+        # 实测代价：seed 42 烧掉 1500 步中的 1320 步、seed 44 在 2/3 原木处烧掉剩余全部步数。
+        # 一棵树本来就有 4~6 块原木，砍完它比去找下一棵更省步。
+
+        hit = observation.get("crosshair_hit") or {}
+
+        if hit.get("block_name") in LEAVES and hit.get("block_distance", 99) < 3.0:
+            self.phase, self.clear_step = "CLEAR", 0
+            self.focus = FOCUS_LOCK
+            print(f"[NAV] step={self.step} 树干被树叶挡住 → 清树叶", flush=True)
+            return self.clear(observation)
+
+        if self.is_wood(observation) and hit["block_distance"] < REACH:
+            self.target = (hit["traced_block_x"], hit["traced_block_y"], hit["traced_block_z"])
+            self.attack += 1
+            self.reaim = 0
+            return [0, 0, 0, self.pitch_bins(observation), 12, 3, 0, 0]
+
+        # 准心滑开（树叶/抖动）：别立刻放弃，用锁定坐标重新对准，最多 20 步
+        if self.attack > 0 and self.reaim < 20:
+            self.reaim += 1
+            return self.aim(self.yaw_bins(observation), self.pitch_bins(observation))
+
+        # 看得到木头但够不到（攻击中距离漂出 3.5 米）→ 先走近，不能原地空瞄
+        if self.is_wood(observation):
+            bins, pbins = self.yaw_bins(observation), self.pitch_bins(observation)
+            if bins or pbins != 12:
+                return self.aim(bins, pbins)
+            # v3.1：这里原来直接 return FORWARD，被地形卡住就永远前进且不打日志
+            self.walk += 1
+            if self.walk >= S3_MAX:
+                self.walk, self.phase = 0, "S0"
+                print(f"[NAV] step={self.step} S3 够不到树干且走不动 → 回 S0", flush=True)
+                return list(NOOP)
+            return list(FORWARD)
+
+        if (hit.get("block_name") not in WOODS) or self.attack >= 90:
+            self.phase, self.pick_wait = "PICK", 0
+            self.pick_logs0 = self.log_count(observation)
+            print(f"[NAV] step={self.step} S3 结束(攻击{self.attack}步) → PICK", flush=True)
+            return list(NOOP)
+        return self.aim(self.yaw_bins(observation), self.pitch_bins(observation))
+
+    # ---------- CLEAR 打掉挡路的树叶 ----------
+    def clear(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+        self.clear_step += 1
+        if hit.get("block_name") not in LEAVES or self.clear_step > 14:
+            self.clear_step = 0
+            self.clears += 1
+            if self.clears >= 6:
+                self.clears, self.phase, self.walk = 0, "S0", 0
+                self.beacon_cool = BEACON_COOLDOWN   # 打不动就先去问方向，别再回到同一片叶子
+                print(f"[NAV] step={self.step} 清树叶 6 轮无果 → 回 S0（信标冷却）", flush=True)
+            else:
+                self.phase, self.look_band, self.look_turn = "LOOK", 0, -1
+                print(f"[NAV] step={self.step} 树叶清掉一片 → 重新环视", flush=True)
+            return list(NOOP)
+        return [0, 0, 0, 12, 12, 3, 0, 0]         # 保持准心，连按攻击
+
+    # ---------- 受阻判定 + 脱困 ----------
+    def blocked(self):
+        """最近 6 步水平位移 < 0.15 米，连续两次 → 判定受阻。
+        正常走一步约 0.216 米，6 步窗口约 1.3 米，正常走路不会误判。"""
+        moved = self.window_moved()
+        if moved is None or moved >= 0.15:
+            self.stuck = 0
+            self.escapes = 0
+            self.push = 0
+            return False
+        self.stuck += 1
+        return self.stuck >= 2
+
+    def start_escape(self, observation):
+        """受阻后分类：
+        贴住实体墙（<0.8m）= 2 格以上，跳不上去；
+          画面里有树 + 树在高处 + 还有挖掘额度 → 挖台阶（STAIR）
+          否则右转 30° 绕开
+        射线越过障碍（无命中/只打到草花）= 一格台阶 → 起跳
+        """
+        pitch = observation["orientation"]["pitch"]
+        if abs(pitch) > 10:                       # 先归零，避免俯角把地面误判成墙
+            self.pitch_target = 0                 # 目标俯仰一起清掉，否则下一步又被抬回去
+            return [0, 0, 0, 12 - int(round(pitch / 15)), 12, 0, 0, 0]
+
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        dist = hit.get("block_distance")
+        attached = dist is not None and dist <= ATTACHED_D and name not in PASSABLE
+
+        # 判定不出实体障碍：先沿原路线硬走几步，还走不动才下结论
+        if not attached and self.push < PUSH_STEPS:
+            self.push += 1
+            self.stuck = 2
+            if self.push == 1:
+                print(f"[NAV] step={self.step} 无实体障碍 → 沿原路线再走 {PUSH_STEPS} 步", flush=True)
+            return list(FORWARD)
+        self.push = 0
+
+        # 2 格墙 + 树在高处 → 挖台阶（不叫 climb，爬山技能另做）
+        if attached and name not in WOODS and self.tree_seen \
+                and self.vert_hint == "up" and self.digs < STAIR_MAX:
+            self.prev_phase = self.phase if self.phase in WALK_PHASES else "S1"
+            self.phase, self.stair_attack = "STAIR", 0
+            self.focus = FOCUS_LOCK
+            print(f"[NAV] step={self.step} 两格墙({dist:.2f}m {name}) + 树在高处 → 挖台阶", flush=True)
+            return self.stair(observation)
+
+        self.escapes += 1
+        # 卡住 → 整段交给 API 选动作（本地不再自己猜「右转 30°」）
+        self.phase, self.esc_left = "ESCAPE", 0
+        self.prev_phase = "S1"
+        print(f"[NAV] step={self.step} 卡住（{name}"
+              f"{'' if dist is None else ' %sm' % round(dist, 2)}）→ 交给 API 脱困", flush=True)
+        return self.escape_ask(observation)
+
+    def record_escape_result(self, observation):
+        """一次脱困动作执行完，算出「有没有用」，供下一次问模型时带上。
+
+        给模型的是**事实**（走了多远、方块还在不在），不是结论，
+        让它自己决定下一次换不换思路。
+        """
+        start = self.esc_start or {}
+        p0 = start.get("pos")
+        pos = observation["position"]
+        hit = observation.get("crosshair_hit") or {}
+        moved_h = None
+        moved_y = None
+        if p0:
+            moved_h = round(math.hypot(pos[0] - p0[0], pos[2] - p0[2]), 2)
+            moved_y = round(pos[1] - p0[1], 2)
+        blk = hit.get("block_name")
+        d = hit.get("block_distance")
+        before = start.get("block")
+        gone = (before not in (None, "none_in_range", "none", "air")
+                and blk != before)
+        self.esc_last = {
+            "id": self.esc_id,
+            "moved": moved_h,
+            "moved_y": moved_y,
+            "block_before": before,
+            "block_now": blk,
+            "block_gone": bool(gone),
+            "dist_now": None if d is None else round(float(d), 2),
+        }
+        print(f"[NAV] step={self.step} 脱困结果 id={self.esc_id} 水平位移={moved_h} "
+              f"垂直={moved_y} 方块 {before}→{blk}（消失={gone}）", flush=True)
+
+    def escape_ask(self, observation):
+        """脱困：本地只报「卡住了」，动作由模型从固定表里选。
+
+        用户 2026-11-11 决定：脱困这一整段先交给 API，不本地猜。
+        模型选一个 id，本地连做 ESCAPE_STEPS 步，然后交回 S1 继续找树。
+        """
+        # 还有剩下的步数 → 继续执行已选动作
+        if self.esc_left > 0 and self.esc_action is not None:
+            self.esc_left -= 1
+            if self.esc_left == 0:
+                self.record_escape_result(observation)   # 算「这次动作到底有没有用」
+                self.phase = "S1"
+                self.push = 0
+                self.stuck = 0
+            return list(self.esc_action)
+
+        # 预算用完 / 问太多次 → 退化为本地右转 30°（保证不会卡死整局）
+        if self.calls >= self.max_calls or self.esc_asks >= ESCAPE_MAX_ASKS:
+            print(f"[NAV] step={self.step} 脱困问不了（calls={self.calls} "
+                  f"asks={self.esc_asks}）→ 本地右转 30°", flush=True)
+            self.phase, self.esc_left = "S1", 0
+            return self.turn(2)
+
+        self.esc_asks += 1
+        self.calls += 1
+        image = observation.get("image_jpeg_base64") or ""
+        hit = observation.get("crosshair_hit") or {}
+        state = {"crosshair": hit.get("block_name"),
+                 "distance": None if hit.get("block_distance") is None
+                 else round(float(hit["block_distance"]), 2),
+                 "pitch": observation["orientation"]["pitch"],
+                 "pos": [round(v, 2) for v in observation["position"]]}
+        # 把「上一次脱困动作 + 它的结果」喂给模型：否则它会反复选同一个无效动作
+        # （实测连问 5 次都选 id=9 挖方块，准心读数从 2.6 漂到 5.3 米，白烧 130 步）
+        extra = ""
+        if self.esc_last is not None:
+            extra = ("\n上一次脱困结果：" + json.dumps(self.esc_last, ensure_ascii=False)
+                     + "\n如果上一次的动作几乎没让你移动（moved 很小）、或者方块还在（block_gone 为 false），"
+                       "就不要再选同一个 id，换一个思路。")
+        try:
+            text = self.client.chat(
+                ESCAPE_PROMPT + extra + "\n当前状态：" + json.dumps(state, ensure_ascii=False),
+                images=[image] if image else ())
+        except Exception as exc:
+            print(f"[NAV] step={self.step} 脱困模型调用失败 {type(exc).__name__}: {exc}",
+                  flush=True)
+            text = ""
+
+        pick = None
+        try:
+            raw = (text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                raw = raw[4:] if raw.lower().startswith("json") else raw
+            data = json.loads(raw)
+            pick = int(data.get("id"))
+        except (ValueError, TypeError, AttributeError):
+            print(f"[NAV] step={self.step} 脱困坏输出 {(text or '')[:40]!r}", flush=True)
+
+        if pick not in ESCAPE_ACTIONS:
+            pick = 2                        # 兜底：左移一步（侧向脱离）
+        self.esc_id = pick
+        self.esc_action = list(ESCAPE_ACTIONS[pick])
+        # 记下动作前的状态，执行完才能算出「这次到底有没有用」
+        self.esc_start = {
+            "pos": list(observation["position"]),
+            "block": hit.get("block_name"),
+            "dist": hit.get("block_distance"),
+            "n": self.esc_asks,
+        }
+        # 挖方块要给足步数：草/泥土徒手约 15~20 tick，8 步挖不掉，
+        # 挖不掉就会被重新判成「又卡住了」，白问一轮 API（实测连问 5 次同一个 9）
+        steps = ESCAPE_MINE_STEPS if pick == 9 else ESCAPE_STEPS
+        self.esc_left = steps - 1
+        self.escapes = 0
+        print(f"[NAV] step={self.step} 脱困 动作id={pick} {self.esc_action} "
+              f"连做 {steps} 步", flush=True)
+        return list(self.esc_action)
+
+    def stair(self, observation):
+        """挖台阶：对准贴脸的 2 格墙连按攻击，削掉上格后起跳上 1 格。
+        每组台阶结束时统一走 JUMP（复用 y 净增判定）。"""
+        hit = observation.get("crosshair_hit") or {}
+        name, dist = hit.get("block_name"), hit.get("block_distance")
+        solid = name is not None and name not in PASSABLE and name not in WOODS \
+            and dist is not None and dist <= 2.5
+
+        if solid and self.stair_attack < STAIR_BREAK:
+            self.stair_attack += 1
+            return [0, 0, 0, 12, 12, 3, 0, 0]     # 视角不动，连按攻击
+
+        self.digs += 1
+        self.prev_phase = self.prev_phase if self.prev_phase in WALK_PHASES else "S1"
+        self.phase, self.jump_step = "JUMP", 0
+        self.jump_y0 = observation["position"][1]
+        print(f"[NAV] step={self.step} 台阶削平(打{self.stair_attack}步) → 起跳", flush=True)
+        return list(JUMP_FORWARD)
+
+    def jump(self, observation):
+        """前进+起跳，观察 8 步后看 y 净增：
+        ≥1 格 = 真的上了一格，回原阶段继续走；否则右转 30° 换方向。"""
+        self.jump_step += 1
+        if self.jump_step < JUMP_STEPS:
+            return list(JUMP_FORWARD)
+
+        gained = observation["position"][1] - self.jump_y0
+        self.phase, self.jump_step = self.prev_phase, 0
+        if gained >= Y_GAIN:
+            self.escapes = 0
+            print(f"[NAV] step={self.step} 跳跃脱困 y+{gained:.2f} → 继续 {self.phase}", flush=True)
+            return list(FORWARD)
+        print(f"[NAV] step={self.step} 跳跃失败 y+{gained:.2f} → 右转 30°", flush=True)
+        return self.turn(2)
+
+    # ---------- PICK 走到掉落点等拾取 ----------
+    def pick(self, observation):
+        """v3.0：加两道闸 —— 捡到就走，捡不到也有总步数上限。
+
+        原来是「追着 self.target 走，直到距离 ≤1.2m 才计时」，一旦够不到
+        就会无限游走（seed 44 实测在 PICK 里烧掉 900+ 步且一行日志都没有）。
+        """
+        self.pick_wait += 1
+
+        # ① 已经捡到东西 → 回 S0（若准心还在树干上，act() 会重新 LOCK 继续砍）
+        if self.log_count(observation) > self.pick_logs0:
+            print(f"[NAV] step={self.step} 拾取成功，原木 {self.log_count(observation)} 个", flush=True)
+            self.phase, self.walk, self.pick_wait, self.target = "S0", 0, 0, None
+            return list(NOOP)
+
+        # ② 总步数上限：捡不到就换目标，别原地耗死
+        if self.pick_wait > PICK_MAX:
+            print(f"[NAV] step={self.step} PICK {PICK_MAX} 步未捡到 → 回 S0", flush=True)
+            self.phase, self.walk, self.pick_wait = "S0", 0, 0
+            return list(NOOP)
+
+        if not self.target:
+            self.phase, self.walk, self.pick_wait = "S0", 0, 0
+            return list(NOOP)
+
+        tx, _, tz = self.target
+        px, _, pz = observation["position"]
+        dist = math.hypot(tx + 0.5 - px, tz + 0.5 - pz)
+        if dist <= 1.2:
+            return list(NOOP)                      # 站到掉落点附近，原地等拾取
+        bins = self.yaw_bins(observation)
+        if bins:
+            return self.aim(bins, 12)
+        return list(FORWARD)
+
+    # ---------- RET 回撤 ----------
+    def ret(self, observation):
+        px, _, pz = observation["position"]
+        if math.hypot(px - self.spawn[0], pz - self.spawn[1]) < 2.0:
+            self.phase, self.asks, self.walk = "S0", 0, 0
+            self.s1_total, self.reasks = 0, 0
+            print(f"[NAV] step={self.step} 已回出生点", flush=True)
+            return list(NOOP)
+        bins = self.yaw_bins_to(observation, self.spawn)
+        if bins:
+            return self.turn(bins)
+        return list(FORWARD)
+
+    # ---------- 走路 / 视角 ----------
+    def walk_action(self, observation):
+        """前进 + 保持俯仰；但走路时不许抬头（抬头准心打天空，什么都探测不到）。"""
+        target = max(0, min(WALK_PITCH_MAX, self.pitch_target))
+        bins = self.pitch_action(observation, target)
+        return [1, 0, 0, bins, 12, 0, 0, 0]
+
+    def pitch_action(self, observation, target):
+        """把俯仰调到 target（度，正=低头）。动作是相对量：12=不动，±1=15°。"""
+        cur = observation["orientation"]["pitch"]
+        return max(0, min(24, 12 + int(round((target - cur) / 15))))
+
+    def x_to_bins(self, x):
+        """画面水平偏移 → 15° 动作档位。x=-0.85 约等于左转 30°。"""
+        return max(-12, min(12, int(round(x * FOV_HALF / 15))))
+
+    # ---------- 几何 ----------
+    def yaw_bins(self, observation):
+        return self.yaw_bins_to(observation, (self.target[0], self.target[2]))
+
+    def yaw_bins_to(self, observation, point):
+        px, _, pz = observation["position"]
+        yaw = observation["orientation"]["yaw"]
+        dx, dz = point[0] + 0.5 - px, point[1] + 0.5 - pz
+        if abs(dx) < 1e-6 and abs(dz) < 1e-6:
+            return 0
+        want = math.degrees(math.atan2(-dx, dz)) % 360      # yaw 0=+Z，增大朝 -X
+        delta = (want - yaw + 540) % 360 - 180
+        return max(-11, min(11, int(round(delta / 15))))
+
+    def yaw_bins_to_wp(self, observation, point):
+        """给「临时路标」用：路标是连续坐标，不是方块中心，所以不加 0.5。"""
+        px, _, pz = observation["position"]
+        yaw = observation["orientation"]["yaw"]
+        dx, dz = point[0] - px, point[1] - pz
+        if abs(dx) < 1e-6 and abs(dz) < 1e-6:
+            return 0
+        want = math.degrees(math.atan2(-dx, dz)) % 360
+        delta = (want - yaw + 540) % 360 - 180
+        return max(-11, min(11, int(round(delta / 15))))
+
+    def pitch_bins(self, observation):
+        px, py, pz = observation["position"]
+        cur = observation["orientation"]["pitch"]
+        tx, ty, tz = self.target
+        horiz = math.hypot(tx + 0.5 - px, tz + 0.5 - pz)
+        want = math.degrees(math.atan2((py + 1.62) - (ty + 0.5), max(0.3, horiz)))  # 正=低头
+        return max(0, min(24, 12 + int(round((want - cur) / 15))))
+
+    # ---------- v3.0 背包与木制合成 ----------
+    def inv_counts(self, observation):
+        """背包按物品计数。observation['inventory'] 是 [{slot,item_id,quantity,equipped,...}]。"""
+        counts = {}
+        for row in observation.get("inventory") or []:
+            name = row.get("item_id")
+            if not name:
+                continue
+            counts[name] = counts.get(name, 0) + int(row.get("quantity") or 1)
+        return counts
+
+    def log_count(self, observation):
+        counts = self.inv_counts(observation)
+        return counts.get("log", 0) + counts.get("log2", 0)
+
+    def slot_of(self, observation, name):
+        for row in observation.get("inventory") or []:
+            if row.get("item_id") == name:
+                return row.get("slot")
+        return None
+
+    def equipped_name(self, observation):
+        for row in observation.get("inventory") or []:
+            if row.get("equipped"):
+                return row.get("item_id")
+        return None
+
+    def pickaxe_slot(self, observation):
+        """可装备的镐：石优先于木。铁镐只要求「合成出来」，不要求装备。"""
+        rows = observation.get("inventory") or []
+        for name in ("stone_pickaxe", "wooden_pickaxe"):
+            for row in rows:
+                if row.get("item_id") == name:
+                    return row.get("slot"), name
+        return None, None
+
+    def craft_done(self, observation):
+        """v3.3：终局目标改为铁镐。木镐/石镐/熔炉只是中间站，不再当作「完成」。"""
+        return self.inv_counts(observation).get("iron_pickaxe", 0) >= 1
+
+    def cobble_need(self, observation):
+        """还差多少圆石：石镐 3 + 熔炉 8，已有则不重复计。"""
+        inv = self.inv_counts(observation)
+        need = 0
+        if inv.get("stone_pickaxe", 0) < 1:
+            need += STONE_NEED
+        if inv.get("furnace", 0) < 1:
+            need += FURNACE_NEED
+        return need
+
+    def auto_phase(self, observation):
+        """v3.3 迷你规划层：按背包决定该合成、该下挖、还是该回去找目标。
+
+        返回 "CRAFT" / "PAIR" / "WIDEN" / None（None = 交给原来的搜索状态机）。
+        挖矿主路径 = PAIR（两格交界下挖法）；dig_vertical / dig_alt 存档保留，不删。
+        """
+        inv = self.inv_counts(observation)
+        wood_pick = inv.get("wooden_pickaxe", 0) >= 1
+        logs = self.log_count(observation)
+
+        # 木镐之前：攒够原木就去合成
+        if not wood_pick:
+            if logs < NEED_LOGS and inv.get("planks", 0) < 4:
+                return None
+            # 木镐是 3x1+2x1 的配方，必须用工作台；放置统一走已验证的 TABLE 事务
+            # （旧的地表放置路径会把工作台放到环境不认可的位置：准心能看到它，
+            #   但 craftable 里始终没有 3x3 物品，craft[219] 连发几十次全失败）
+            if not self.placed_table and inv.get("crafting_table", 0) >= 1 \
+                    and not self.table_gave_up:
+                if self.tbl_stage is None:
+                    self.tbl_stage = "ALIGN"
+                return "TABLE"
+            return "CRAFT"
+
+        # 木镐之后：圆石不够就去挖，够了就去合成石镐 / 熔炉
+        need = self.cobble_need(observation)
+        cob = inv.get("cobblestone", 0)
+        if need > 0 and cob < need and not self.dig_failed:
+            return "PAIR"
+        # 圆石够了但石镐/熔炉还没出来：3x3 合成必须先有工作台（木镐同理）。
+        if self.table_needed(observation):
+            if (not self.placed_table and inv.get("crafting_table", 0) >= 1
+                    and not self.table_gave_up):
+                if self.tbl_stage is None:
+                    self.tbl_stage = "ALIGN"
+                return "TABLE"
+            return "CRAFT"
+        # 已经不需要 3x3 了：放在那里的工作台按约定破坏回收（所有情况都拆）
+        if self.placed_table and self.need_teardown:
+            if self.tbl_stage is None:
+                self.tbl_stage = "BREAK"
+            return "TABLE"
+        return "CRAFT"
+
+    def table_needed(self, observation):
+        """还「真的需要」3x3 工作台吗？木镐也是 3x3 配方（3 木板 + 2 木棍）。
+
+        用户定死：工作台所有情况下都是「合成完就破坏回收」——
+        所以这个判据为 False 时，已经放下的工作台必须拆掉。
+        """
+        inv = self.inv_counts(observation)
+        cob = inv.get("cobblestone", 0)
+        return ((inv.get("wooden_pickaxe", 0) < 1)
+                or (inv.get("stone_pickaxe", 0) < 1 and cob >= STONE_NEED)
+                or (inv.get("furnace", 0) < 1 and cob >= FURNACE_NEED))
+
+    def next_craft(self, observation):
+        """按依赖顺序决定下一个动作。返回 ("craft"|"place", 物品名) 或 None。
+
+        v3.3 完整链条（不再依赖 craftable 字段，见 v3.1 的教训）：
+          原木 → 木板 → 工作台 →(放置)→ 木棍 → 木镐
+                              → 木棍 → 石镐(3 圆石)
+                              → 熔炉(8 圆石)
+        None 有两种含义：真的没事做（铁镐到手），或需要交给 DIG 去补圆石。
+        """
+        inv = self.inv_counts(observation)
+        logs = self.log_count(observation)
+        # 工作台是否「可用」，以环境给的 nearby_tools.table 为准（3x3 合成的前提）
+        if (observation.get("nearby_tools") or {}).get("table"):
+            self.placed_table = True
+        planks = inv.get("planks", 0)
+        sticks = inv.get("stick", 0)
+        cob = inv.get("cobblestone", 0)
+        wood_pick = inv.get("wooden_pickaxe", 0) >= 1
+        stone_pick = inv.get("stone_pickaxe", 0) >= 1
+        furnace = inv.get("furnace", 0) >= 1
+
+        if self.craft_done(observation):
+            return None                                    # 铁镐到手，收工
+
+        # 放置是否成功，一律以「物品从背包消失」为准（用户定的一贯检测）。
+        # 上一步发过放置动作 → 这一步核对；没消失就是放置失败，别当成功。
+        if self.place_pending:
+            self.place_pending = False
+            if inv.get("crafting_table", 0) < self.tables_before:
+                self.placed_table = True
+            else:
+                self.placed_table = False
+                self.place_fail += 1
+                # 放不下就把人往边上挪一步，把自己占的那格空出来再放（用户定的做法）
+                self.place_strafe = 2
+                print(f"[CRAFT] 放置失败（物品没消失，第 {self.place_fail} 次）→ 平移身体再试",
+                      flush=True)
+
+        # 1) 工作台：只有「真的还有 3x3 合成要做」时才需要它（木镐也要）。
+        #    用完即拆，所以判据为 False 时不该再去放。
+        if not self.placed_table and self.table_needed(observation) \
+                and not self.table_gave_up:
+            have = inv.get("crafting_table", 0)
+            if self.tables_made < TABLES_WANTED and (logs > 0 or planks >= 4):
+                if planks < 4:
+                    return ("craft", "planks")
+                return ("craft", "crafting_table")
+            if have >= 1:
+                return ("place", "crafting_table")
+            return None
+
+        # 2) 木镐
+        if not wood_pick:
+            if sticks < 2:
+                if planks < 2:
+                    return ("craft", "planks") if logs > 0 else None
+                return ("craft", "stick")
+            if planks < 3:
+                return ("craft", "planks") if logs > 0 else None
+            return ("craft", "wooden_pickaxe")
+
+        # 3) 石镐（要先有 3 圆石，不够就返回 None 交给 DIG）
+        if not stone_pick:
+            if sticks < 2:
+                if planks < 2:
+                    return ("craft", "planks") if logs > 0 else None
+                return ("craft", "stick")
+            if cob < STONE_NEED:
+                return None
+            return ("craft", "stone_pickaxe")
+
+        # 4) 熔炉（8 圆石）
+        if not furnace:
+            if cob < FURNACE_NEED:
+                return None
+            return ("craft", "furnace")
+
+        return None
+
+    def craft(self, observation):
+        """每步只发一个**一次性**动作（合成/放置），下一步读背包再决定。
+
+        一次性动作绝不能跨步重复（会连做 20 次把材料烧光），
+        所以这里用 craft_wait 冷却，冷却期间只发 NOOP。
+        """
+        if self.craft_wait > 0:
+            self.craft_wait -= 1
+            return list(NOOP)
+
+        craftable = set(observation.get("craftable") or [])
+        plan = self.next_craft(observation)
+        if plan is None:
+            # 什么都做不了：还有原木就再等等（合成可能刚生效），没了就回去砍树
+            if self.log_count(observation) > 0:
+                self.craft_wait = 3
+                return list(NOOP)
+            self.phase = "S0"
+            self.tree_wp, self.walk = None, 0
+            print(f"[NAV] step={self.step} 合成缺素材 → 回 S0 继续砍树", flush=True)
+            return list(NOOP)
+
+        kind, name = plan
+
+        # 3x3 物品合成前，必须让准心真的对上工作台。
+        # 依据 NearbyCraftCommandsImplementation.hasNearbyCraftingTable：
+        #   距离 ≤5 格 且 在视野内（水平 ±35°、垂直 ±21.9°）；
+        # 不满足 → nearby_tools.table=false → craft_smelt 的 3x3 位全被清空 → 合成必失败。
+        # 这里用坐标反算角度摆过去，转向这一步不算一次合成失败。
+        if (kind == "craft" and name in TABLE_3X3
+                and not (observation.get("nearby_tools") or {}).get("table")
+                and self.table_pos is not None):
+            yb, pb = EnvPerception.aim_at(observation, *self.table_pos)
+            if yb != 0 or pb != 12:
+                print(f"[CRAFT] step={self.step} 合 {name} 前先对准工作台 "
+                      f"{self.table_pos}（yaw{'%+d' % yb} 俯仰{'%+d' % (pb - 12)}）", flush=True)
+                self.craft_wait = 0
+                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+
+        if name != self.craft_target:
+            self.craft_target, self.craft_tries = name, 0
+        self.craft_tries += 1
+        if self.craft_tries > CRAFT_RETRY_MAX:
+            verb = "合成" if kind == "craft" else "放置"
+            print(f"[NAV] step={self.step} {verb} {name} 连续 {CRAFT_RETRY_MAX} 次无进展 → 放弃",
+                  flush=True)
+            self.craft_target, self.craft_tries = None, 0
+            if name == "wooden_pickaxe":
+                # 木镐做不出来，多半是工作台没真正落在附近：重做一张再放
+                self.placed_table = False
+            self.craft_wait = 5
+            return list(NOOP)
+
+        if kind == "craft":
+            idx = CRAFT_INDEX.get(name)
+            if idx is None:
+                self.craft_wait = 2
+                return list(NOOP)
+            self.craft_wait = CRAFT_COOLDOWN
+            if name == "crafting_table":
+                self.tables_made += 1
+            print(f"[NAV] step={self.step} 合成 {name} craft[{idx}]", flush=True)
+            return [0, 0, 0, 12, 12, 4, idx, 0]
+
+        slot = self.slot_of(observation, name)
+        if slot is None:
+            self.craft_wait = 2
+            return list(NOOP)
+
+        # 准心已经对着一个工作台 → 说明已经放好了，别再往它上面放（必定失败）
+        if (observation.get("crosshair_hit") or {}).get("block_name") == name:
+            self.placed_table = True
+            self.place_pending = False
+            print(f"[NAV] step={self.step} 已有 {name} 在眼前 → 视为已放置", flush=True)
+            return list(NOOP)
+
+        # 上次放失败 → 先平移把身体挪开一格，让脚下那格空出来
+        if self.place_strafe > 0:
+            self.place_strafe -= 1
+            return [0, 1, 0, 12, 12, 0, 0, 0]      # 左平移
+
+        # 放置：先把准心压到脚前的地面。平视时准心打在树干或远处，
+        # [5]=6 没有可依附的面，会一直悄悄失败（seed 42 实测连试 60 步无一次成功）。
+        bins = self.pitch_action(observation, PLACE_PITCH)
+        if bins != 12:
+            self.craft_tries -= 1                 # 对准动作不算一次失败
+            return [0, 0, 0, bins, 12, 0, 0, 0]
+
+        hit = observation.get("crosshair_hit") or {}
+        name_hit, dist_hit = hit.get("block_name"), hit.get("block_distance")
+
+        # 依附面必须是「地面类」，不能是树干/树叶。
+        # 实测 seed 42：埋头 50° 时准心先撞上贴身的树干，工作台被架在树干侧面，
+        # 之后 nearby_tools.table 一直是 false，木镐 craft[219] 连发 6 次全部无效。
+        if name_hit in WOODS or name_hit in LEAVES:
+            self.craft_tries -= 1                 # 转开不算一次失败
+            self.place_probe += 1
+            if self.place_probe <= 8:
+                print(f"[NAV] step={self.step} 准心对着 {name_hit}，先右转 90° 再放", flush=True)
+                return [0, 0, 0, 12, 18, 0, 0, 0]
+            self.place_probe = 0
+            self.craft_wait = 5
+            return list(NOOP)
+
+        usable = (name_hit is not None and name_hit not in NO_HIT
+                  and name_hit not in NOT_PLACE_ON and dist_hit is not None
+                  and dist_hit <= PLACE_REACH)
+        if not usable:
+            self.craft_tries -= 1                 # 微调不算失败
+            self.place_probe += 1
+            if self.place_probe <= 8:
+                return list(FORWARD)              # 往外挪一点，找一块能放的地面
+            self.place_probe = 0
+            if self.place_fail < 3:
+                self.place_fail += 1
+                self.craft_wait = 2
+                print(f"[NAV] step={self.step} 放不下（准心={name_hit}）→ 平移一格再试"
+                      f"（{self.place_fail}/3）", flush=True)
+                return [0, 1, 0, 12, 12, 0, 0, 0]     # 左平移一格，换个落脚格
+            print(f"[NAV] step={self.step} 连续 {self.place_fail} 次放不下 → 暂停放置", flush=True)
+            self.craft_wait = 10
+            return list(NOOP)
+
+        self.place_probe = 0
+        self.craft_wait = PLACE_COOLDOWN
+        # 不乐观置位：下一回合用「物品是否从背包消失」核对（用户定的统一检测）
+        self.place_pending = True
+        self.tables_before = self.inv_counts(observation).get("crafting_table", 0)
+        print(f"[NAV] step={self.step} 放置 {name} slot={slot} 面={name_hit}@{dist_hit:.2f}m",
+              flush=True)
+        return [0, 0, 0, 12, 12, 6, 0, slot]
+
+
+    # ======================================================================
+    # 【垂直挖矿法】v1 —— 只挖自己脚下那一格，一直垂直下挖。
+    # 已存档保留作对照。缺点（实测）：
+    #   · 井只有 1 格宽，人占着唯一空格 → 到石层后工作台放不下（连试 232 次失败）
+    #   · 挖了有时不下降，需要恢复层补一步前进
+    # 方法名保留 dig_vertical，新的「交替挖矿法」见 dig_alt。
+    # ======================================================================
+    def dig_vertical(self, observation):
+        pos = observation["position"]
+        y = pos[1]
+        hit = observation.get("crosshair_hit") or {}
+        cob = self.inv_counts(observation).get("cobblestone", 0)
+        need = self.cobble_need(observation)
+
+        if self.dig_probe == 0:
+            self.dig_probe = 1
+            self.dig_y0 = y
+            self.dig_stage = "EQUIP"
+            self.perc.start_scan()
+            print(f"[DIG] step={self.step} 进入下挖 y={y:.2f} 需圆石={need} "
+                  f"手持={self.equipped_name(observation)}", flush=True)
+
+        if need <= 0 or cob >= need:
+            print(f"[DIG] step={self.step} 圆石 {cob}/{need} → 转合成", flush=True)
+            self.phase = "CRAFT"
+            return list(NOOP)
+
+        self.dig_steps += 1
+        if self.dig_steps > DIG_MAX:
+            print(f"[DIG] step={self.step} DIG {DIG_MAX} 步未达成 y={y:.2f} 圆石={cob} → 停",
+                  flush=True)
+            self.dig_failed, self.phase = True, "S0"
+            return list(NOOP)
+
+        # ===== 任务层：当前任务是「下矿」，动作只能是向下挖 =====
+        # 感知层只给事实；跳跃属于「越过障碍」任务、绕行属于「寻路」任务，都不在这里触发。
+
+        # ⓪ 装备（守卫前置）：镐必须拿在手上，否则挖石头极慢且不掉落
+        if self.dig_stage == "EQUIP":
+            held = self.equipped_name(observation)
+            if held in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe"):
+                self.dig_stage = "CHECK"
+                return list(NOOP)
+            slot, name = self.pickaxe_slot(observation)
+            if slot is None:
+                print(f"[DIG] step={self.step} 背包里没有镐 → 回 CRAFT", flush=True)
+                self.phase = "CRAFT"
+                return list(NOOP)
+            print(f"[DIG] step={self.step} 装备 {name} slot={slot}（原手持={held}）", flush=True)
+            self.dig_stage = "EQUIP_WAIT"
+            return [0, 0, 0, 12, 12, 5, 0, slot]
+
+        if self.dig_stage == "EQUIP_WAIT":
+            self.dig_stage = "EQUIP"
+            return list(NOOP)
+
+        # ① 把视角压到正下方（俯仰 90°）
+        if self.dig_stage == "CHECK":
+            pb = self.perc.pitch_action(observation, 90)
+            if pb != 12:
+                self.dig_stage = "READ"
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            self.dig_stage = "READ"
+
+        # ② 读事实：射线打在正下方，traced_block 就是脚下那一格（可能是草丛）
+        if self.dig_stage == "READ":
+            px, py, pz = observation["position"]
+            cx, cy, cz = int(math.floor(px)), int(math.floor(py)), int(math.floor(pz))
+            nm = hit.get("block_name")
+            hx, hy, hz = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                          hit.get("traced_block_z"))
+            if nm in ("lava", "water"):
+                print(f"[DIG] 守卫：正下方是 {nm} → 停", flush=True)
+                self.dig_failed, self.phase = True, "S0"
+                return list(NOOP)
+            if nm is None or nm in NO_HIT or hx is None:
+                print(f"[DIG] 守卫：正下方无实体({nm}) → 停", flush=True)
+                self.dig_failed, self.phase = True, "S0"
+                return list(NOOP)
+            if hx != cx or hz != cz or hy > cy:
+                print(f"[DIG] 读数不在自身列（{hx},{hy},{hz} vs 列 {cx},{cz}）→ 微调", flush=True)
+                return list(NOOP)
+            self.dig_target = (hx, hy, hz)
+            self.dig_target_name = nm
+            self.dig_stage = "MINE"
+            print(f"[DIG] step={self.step} 正下方 {nm}@{hit.get('block_distance'):.2f}"
+                  f" 格={self.dig_target} y={py:.2f} → 向下挖", flush=True)
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+
+        # ③ 挖：读数还是那一格就继续打
+        if self.dig_stage == "MINE":
+            tx, ty, tz = self.dig_target
+            if (hit.get("traced_block_x") == tx and hit.get("traced_block_y") == ty
+                    and hit.get("traced_block_z") == tz):
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[DIG] step={self.step} 那一格已挖掉（y={y:.2f} 圆石={cob}）", flush=True)
+            self.dig_stage = "SETTLE"
+            self.dig_march = 3
+            return list(NOOP)
+
+        # ④ 结算：应该掉 1 格；没掉就前进 1 步（恢复层，不是任务层）
+        if self.dig_stage == "SETTLE":
+            # 补丁：草丛/花/高草/蘑菇这类非实体方块本来就不承载人物，
+            # 挖掉它不需要「掉一格」，直接继续往下读，不触发恢复层的前进。
+            if self.dig_target_name in PASSABLE:
+                self.dig_stage = "READ"
+                return list(NOOP)
+            if self.dig_y0 is not None and y <= self.dig_y0 - 0.4:
+                self.dig_y0 = y
+                self.dig_march = 0
+                self.dig_stage = "READ"
+                return list(NOOP)
+            if self.dig_march > 0:
+                self.dig_march -= 1
+                return list(FORWARD)
+            print(f"[DIG] step={self.step} 挖了但没下降（y={y:.2f}）→ 前进 1 步后重试", flush=True)
+            self.dig_stage = "READ"
+            return list(FORWARD)
+        return list(NOOP)
+
+    # ---------- WIDEN：把 1 格竖井挖成 2 格宽（腾出放工作台的位置）----------
+    def widen(self, observation):
+        """平视略俯 30°，挖开正前方「身体高度」那一格，让身边多出一个空格。
+
+        为什么必须这么做：1 格宽竖井里，人占着唯一的一格，工作台无处可放
+        （实测连试 232 次全失败）。挖掉侧壁后，那一格就是空的，工作台能落进去。
+        """
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        dist = hit.get("block_distance")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"), hit.get("traced_block_z"))
+
+        if self.wide_stage == "aim":
+            pb = self.pitch_action(observation, 30)      # 略俯，打在身体那一格
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            if name is None or name in NO_HIT:
+                print(f"[WIDE] step={self.step} 前方无实体 → 右转 90° 换个方向", flush=True)
+                return [0, 0, 0, 12, 18, 0, 0, 0]
+            if dist is not None and dist > REACH:
+                return list(FORWARD)
+            self.wide_target = cur
+            self.wide_stage = "mine"
+            print(f"[WIDE] step={self.step} 挖侧壁 {name}@{dist:.2f} 格={cur}", flush=True)
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+
+        if cur == self.wide_target:
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+        print(f"[WIDE] step={self.step} 侧壁已挖开 → 去放工作台", flush=True)
+        self.widened, self.wide_stage = True, "aim"
+        self.phase = "CRAFT"
+        return list(NOOP)
+
+    # ======================================================================
+    # 【交替挖矿法】v2 —— 用户算法：只挖「旁边那一格」，确认下方不是空洞才迈步。
+    #   TURN(转到 A/B 朝向) → AIM(低头 30° 对准旁边那格) → MINE(挖掉)
+    #   → VERIFY(低头 65° 看那格下方是否空洞) → MOVE(走过去落 1 格)
+    #   → 转 180°，A/B 两列交替，井自然就是 2 格宽。
+    # 好处：从不挖自己脚下、不依赖"挖掉会掉"的假设；到石层后两格都在，工作台放得下。
+    # ======================================================================
+    def dig_side_target(self, observation):
+        """算出「紧邻那一格」的方块坐标：朝向前进 1 格、与脚下同层。
+
+        为什么用坐标而不是固定角度：固定 30° 会打到 1.7~3.2 米外的方块，
+        人要跟着漂；按坐标反算角度 + 核对 traced_block 才能只挖紧邻那格。
+        """
+        px, py, pz = observation["position"]
+        cx, cy, cz = int(math.floor(px)), int(math.floor(py)), int(math.floor(pz))
+        yaw = math.radians(observation["orientation"]["yaw"])
+        fx, fz = -math.sin(yaw), math.cos(yaw)
+        return (cx + int(round(fx)), cy - 1, cz + int(round(fz)))
+
+    def dig_alt(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+        name, dist = hit.get("block_name"), hit.get("block_distance")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"), hit.get("traced_block_z"))
+        y = observation["position"][1]
+        cob = self.inv_counts(observation).get("cobblestone", 0)
+        need = self.cobble_need(observation)
+
+        if self.dig_probe == 0:
+            self.dig_probe = 1
+            self.dig_y0 = y
+            self.dig_stage, self.dig_face = "TURN", 0
+            self.dig_base_h = observation["orientation"]["yaw"]
+            print(f"[ALT] step={self.step} 进入交替下挖 y={y:.2f} 需圆石={need} "
+                  f"手持={self.equipped_name(observation)}", flush=True)
+
+        if need <= 0 or cob >= need:
+            print(f"[ALT] 圆石 {cob}/{need} → 转合成", flush=True)
+            self.phase = "CRAFT"
+            return list(NOOP)
+
+        self.dig_steps += 1
+        if self.dig_steps > DIG_MAX:
+            print(f"[ALT] 步数上限 y={y:.2f} 圆石={cob} → 停", flush=True)
+            self.dig_failed, self.phase = True, "S0"
+            return list(NOOP)
+
+        # G. 装备：镐必须在手上
+        if self.equipped_name(observation) not in ("wooden_pickaxe", "stone_pickaxe",
+                                                   "iron_pickaxe"):
+            slot, nm = self.pickaxe_slot(observation)
+            if slot is None:
+                self.phase = "CRAFT"
+                return list(NOOP)
+            print(f"[ALT] step={self.step} 装备 {nm} slot={slot}", flush=True)
+            return [0, 0, 0, 12, 12, 5, 0, slot]
+
+        # ⓪ 等落地：刚走完只等最多 10 步，避免 y 微小抖动导致永远等下去（会静默空转）
+        if self.alt_wait > 0:
+            self.alt_wait -= 1
+            changed = self.alt_last_y is None or abs(y - self.alt_last_y) > 0.02
+            self.alt_last_y = y
+            if changed or self.alt_wait == 0:
+                self.alt_wait = 0
+            else:
+                return list(NOOP)
+
+        # ① TURN：每轮转 90° 面向「要挖的那一格」（不转就无法判断坠落风险）
+        #    转向左右交替，于是人在相邻两格之间来回，井就是 2 格宽。
+        if self.dig_stage == "TURN":
+            if not self.turned_round:
+                self.turned_round = True
+                print(f"[ALT] step={self.step} 转 90°（方向 {self.dig_turn_sign:+d}）", flush=True)
+                return self.turn(6 * self.dig_turn_sign)
+            self.dig_stage = "AIM"
+
+        # ② AIM：用坐标算出「紧邻的那一格」，按坐标反算角度对准，再核对准心是否命中它
+        if self.dig_stage == "AIM":
+            # 先清掉挡视线的草/花/藤蔓等非实体方块（否则射线永远打在它们身上）
+            if name in PASSABLE:
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            tgt = self.dig_side_target(observation)
+            self.dig_target = tgt
+            yb, pb = EnvPerception.aim_at(observation, *tgt)
+            if yb != 0 or pb != 12:
+                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+            if cur == tgt:
+                self.dig_stage = "MINE"
+                print(f"[ALT] step={self.step} 核对命中 {name}@{dist:.2f} 目标格={tgt}", flush=True)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            # 没命中目标格：说明被别的方块挡住 —— 不挖，原地等/微调
+            if self.dig_steps % 10 == 1:
+                print(f"[ALT] step={self.step} 未命中目标{tgt}（准心={name}@{dist}）→ 微调",
+                      flush=True)
+            return list(NOOP)
+
+        # ③ MINE：连按攻击直到那一格消失
+        if self.dig_stage == "MINE":
+            if cur == self.dig_target:
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            self.dig_stage = "VERIFY"
+            return list(NOOP)
+
+        # ④ VERIFY：低头 65° 看目标格下方，确认不是空洞才迈步
+        if self.dig_stage == "VERIFY":
+            pb = self.pitch_action(observation, 65)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            if name in ("lava", "water") or name is None or name in NO_HIT:
+                print(f"[ALT] step={self.step} 目标下方是 {name} → 不迈步，停手", flush=True)
+                self.dig_failed, self.phase = True, "S0"
+                return list(NOOP)
+            print(f"[ALT] step={self.step} 下方 {name}@{dist} 实心 → 迈步", flush=True)
+            self.dig_stage, self.dig_march = "MOVE", 2
+
+        # ⑤ MOVE：走过去（落 1 格），确认 y 真的降了；没降就多走两步，仍不降则回 VERIFY
+        if self.dig_march > 0:
+            self.dig_march -= 1
+            return [2, 0, 0, 12, 12, 0, 0, 0] if self.dig_face else list(FORWARD)
+        if self.dig_y0 is not None and y > self.dig_y0 - 0.4:
+            if self.dig_move_try < 2:
+                self.dig_move_try += 1
+                self.dig_march = 2
+                print(f"[ALT] step={self.step} 没落下去(y={y:.2f}) → 再走两步 "
+                      f"({self.dig_move_try}/2)", flush=True)
+                return list(FORWARD)
+            print(f"[ALT] step={self.step} 连续没落下去 → 回 VERIFY 重看", flush=True)
+            self.dig_move_try, self.dig_stage = 0, "VERIFY"
+            return list(NOOP)
+        self.dig_move_try = 0
+        self.dig_y0 = y
+        self.alt_wait = 10                           # 刚走完 → 最多等 10 步落地
+        self.dig_turn_sign = -self.dig_turn_sign     # 下一轮转向左右交替
+        self.turned_round = False
+        print(f"[ALT] step={self.step} 落下一层 y={y:.2f} 圆石={cob} → 转 180°", flush=True)
+        self.dig_face = 1 - self.dig_face
+        self.dig_stage = "TURN"
+        return list(NOOP)
+
+    # ======================================================================
+    # 【第三种下矿法 · PAIR】两格交界下挖法（用户方案，2026-11-11 定）
+    #
+    #   ① ALIGN     左右平移（action[1]），让人站在「两格交界」上
+    #                （碰撞箱跨两格 → 挖掉任一侧都不会掉下去）
+    #   ② LOOK/MINE 低头 90°，挖掉「正站着的方块」
+    #                —— 目标格一律取自准心实际命中 traced_block，不用 floor(y)−1 猜
+    #   ③ SIDE_*    转 ±90°，再从 90° 逐步抬头，直到准心离开本列
+    #                —— 离开本列时命中的那一格，就是「邻列那一格」，挖掉
+    #   ④ CHECK_*   每挖掉一格都低头 90° 复核脚下：none / water / lava → 立刻停手
+    #   ⑤ DROP      本列 + 邻列都空 → 自然下落 1 格 → 回 ①，逐层下降
+    #
+    # 与前两种的区别（三种并存，互不覆盖）：
+    #   dig_vertical：1 格竖井，挖正下方，靠「挖掉就掉」下降          → 存档
+    #   dig_alt     ：交替挖相邻格，目标格靠 floor(y)−1 推算 → 会打偏 → 存档
+    #   dig_pair    ：站位跨两格 + 目标格全部由准心实际命中确定       → 当前主路径
+    # ======================================================================
+    @staticmethod
+    def pair_frac(pos):
+        """(x 残差, z 残差)：相对**最近**方块边界的偏差。0 = 正落在两格交界。"""
+        return pos[0] - round(pos[0]), pos[2] - round(pos[2])
+
+    @staticmethod
+    def pair_col(observation):
+        """人当前所在列（水平格坐标），只拿来判断「准心是否已离开本列」。"""
+        px, _, pz = observation["position"]
+        return int(math.floor(px)), int(math.floor(pz))
+
+    @staticmethod
+    def pair_strafe(observation, axis, gap):
+        """沿指定轴 ± 方向平移一步（action[1]：1=左、2=右，相对当前朝向）。
+
+        gap = 当前坐标 − 最近的方块边界，所以「需要的移动方向 = −gap」。
+        用右手向量换算成左/右，避免"转身之后平移方向反了"这种低级错
+        （朝向靠实测标定：yaw 0 → 前进 +Z，右手 = −X）。
+        """
+        yaw = math.radians(observation["orientation"]["yaw"])
+        rx, rz = -math.cos(yaw), -math.sin(yaw)      # 右手向量
+        want_x, want_z = (1.0, 0.0) if axis == 0 else (0.0, 1.0)
+        dot = want_x * rx + want_z * rz              # >0 = 该轴正方向在右手边
+        right = (dot > 0) == (gap < 0)               # 要往该轴 + 方向走 ⇔ gap < 0
+        return [0, 2 if right else 1, 0, 12, 12, 0, 0, 0]
+
+    @staticmethod
+    def pair_forward(observation, front_gap, front_axis):
+        """沿「前向轴」前进/后退一步（action[0]：1=前进、2=后退，相对当前朝向）。
+
+        front_gap = 当前坐标 − 目标坐标，所以「需要的移动方向 = −front_gap」。
+        """
+        yaw = math.radians(observation["orientation"]["yaw"])
+        fx, fz = -math.sin(yaw), math.cos(yaw)
+        along = fx if front_axis == 0 else fz     # 前进时该轴的位移符号
+        same = (along > 0) == (front_gap < 0)     # 要往该轴 + 方向走 ⇔ front_gap < 0
+        return [1, 0, 0, 12, 12, 0, 0, 0] if same else [2, 0, 0, 12, 12, 0, 0, 0]
+
+    def pair_axes(self, observation):
+        """按基准朝向给出 (横向轴 = 交界轴, 前向轴)；0 = x，1 = z。
+
+        轴线必须按**基准朝向**算，不能按当前朝向算 —— 挖邻列时人会转 90°，
+        用当前朝向算会把「横向」和「前向」判反，井就被挖成 3 格宽（已踩过）。
+        """
+        yaw = (self.pair_base_yaw if self.pair_base_yaw is not None
+               else observation["orientation"]["yaw"])
+        rad = math.radians(yaw)
+        fx, fz = -math.sin(rad), math.cos(rad)
+        front_axis = 0 if abs(fx) > abs(fz) else 1
+        return 1 - front_axis, front_axis
+
+    def pair_other_col(self, observation):
+        """人跨两列，返回「另一列」的格坐标与把它摆在正前方的 yaw。
+
+        另一列判定（交界对齐后 px 落在方块边界上）：
+          floor(px) 是本列；px 超过「本列中心」→ 另一列在 + 侧，否则在 − 侧。
+        """
+        side_axis, _ = self.pair_axes(observation)
+        px, _, pz = observation["position"]
+        coord = px if side_axis == 0 else pz
+        c0 = int(math.floor(coord))
+        c1 = c0 + 1 if coord > c0 + 0.5 else c0 - 1
+        if side_axis == 0:
+            dx, dz = (c1 + 0.5) - px, 0.0
+        else:
+            dx, dz = 0.0, (c1 + 0.5) - pz
+        want_yaw = math.degrees(math.atan2(-dx, dz)) % 360
+        return c1, want_yaw
+
+    def dig_pair(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+        name, dist = hit.get("block_name"), hit.get("block_distance")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        px, py, pz = observation["position"]
+        y = py
+        inv = self.inv_counts(observation)
+        cob, need = inv.get("cobblestone", 0), self.cobble_need(observation)
+
+        # ---- 首帧初始化 ----
+        if self.dig_probe == 0:
+            self.dig_probe = 1
+            self.dig_steps = 0
+            self.dig_y0 = y
+            self.pair_stage = "ALIGN"
+            self.pair_align = 0
+            self.pair_side = 1
+            self.pair_mine = 0
+            self.pair_wait = 0
+            self.pair_last_y = y
+            self.pair_pitch_deg = PAIR_SIDE_PITCH
+            self.pair_retry = 0
+            self.pair_base_yaw = None
+            self.pair_slot_y = None
+            self.pair_target = None
+            gx, gz = self.pair_frac(observation["position"])
+            print(f"[PAIR] step={self.step} 进入两格交界下挖 y={y:.2f} 需圆石={need} "
+                  f"pos=({px:.2f},{py:.2f},{pz:.2f}) 残差=({gx:+.2f},{gz:+.2f}) "
+                  f"列={self.pair_col(observation)} 手持={self.equipped_name(observation)}",
+                  flush=True)
+
+        # ---- 退出条件 ----
+        if need <= 0 or cob >= need:
+            print(f"[PAIR] 圆石 {cob}/{need} → 转合成", flush=True)
+            self.phase = "CRAFT"
+            return list(NOOP)
+        self.dig_steps += 1
+        if self.dig_steps > PAIR_MAX_STEPS:
+            print(f"[PAIR] 步数上限 y={y:.2f} 圆石={cob} → 停", flush=True)
+            self.dig_failed, self.phase = True, "S0"
+            return list(NOOP)
+
+        # ---- 装备：镐必须在手上 ----
+        if self.equipped_name(observation) not in ("wooden_pickaxe", "stone_pickaxe",
+                                                   "iron_pickaxe"):
+            slot, nm = self.pickaxe_slot(observation)
+            if slot is None:
+                self.phase = "CRAFT"
+                return list(NOOP)
+            print(f"[PAIR] step={self.step} 装备 {nm} slot={slot}", flush=True)
+            return [0, 0, 0, 12, 12, 5, 0, slot]
+
+        # ================== ① ALIGN：站到两格交界 ==================
+        # 几何：一个轴落在方块边界（0.0，AABB 跨两列），另一轴落在格中心（0.5，只占一列）。
+        # 这样两层两格挖完人就掉 1 格；两轴都在边界上会跨 4 格、得挖 4 格才掉。
+        # 交界轴选「横向轴」（垂直当前朝向那一轴）—— 因为邻列就是横向转 90° 挖出来的。
+        if self.pair_stage == "ALIGN":
+            yaw = observation["orientation"]["yaw"]
+            if self.pair_base_yaw is None:
+                snap = (round(yaw / 90.0) * 90.0) % 360      # 首次：摆到最近的 90° 倍数
+            else:
+                snap = self.pair_base_yaw                    # 之后：一律摆回基准朝向
+            dyaw = (snap - yaw + 540) % 360 - 180
+            if abs(dyaw) > 7:
+                yb = max(-12, min(12, int(round(dyaw / 15))))
+                print(f"[PAIR] step={self.step} 摆回基准朝向 yaw {yaw:.0f}° → {snap:.0f}°",
+                      flush=True)
+                return self.turn(yb)
+            self.pair_base_yaw = snap
+
+            gx, gz = self.pair_frac(observation["position"])
+            side_axis, front_axis = self.pair_axes(observation)
+            front_gap = (gx if front_axis == 0 else gz) - PAIR_CENTER_FRAC
+            side_gap = (gx if side_axis == 0 else gz) - PAIR_TARGET_FRAC
+
+            if abs(front_gap) <= PAIR_ALIGN_TOL and abs(side_gap) <= PAIR_ALIGN_TOL:
+                print(f"[PAIR] step={self.step} 已站交界 横向{'x' if side_axis == 0 else 'z'}"
+                      f"残差={side_gap:+.2f} 前向残差={front_gap:+.2f} "
+                      f"pos=({px:.2f},{pz:.2f}) → 低头看脚下", flush=True)
+                self.pair_stage, self.pair_mine = "LOOK", 0
+                return list(NOOP)
+
+            if self.pair_align >= PAIR_ALIGN_MAX:
+                print(f"[PAIR] step={self.step} 对齐步数用尽 横向={side_gap:+.2f} "
+                      f"前向={front_gap:+.2f} → 直接开挖", flush=True)
+                self.pair_stage, self.pair_mine = "LOOK", 0
+                return list(NOOP)
+            self.pair_align += 1
+            if abs(side_gap) > PAIR_ALIGN_TOL:
+                print(f"[PAIR] step={self.step} 横向平移 {'x' if side_axis == 0 else 'z'} "
+                      f"残差={side_gap:+.2f}（第 {self.pair_align} 步）", flush=True)
+                return self.pair_strafe(observation, side_axis, side_gap)
+            print(f"[PAIR] step={self.step} 前向微调 残差={front_gap:+.2f}"
+                  f"（第 {self.pair_align} 步）", flush=True)
+            return self.pair_forward(observation, front_gap, front_axis)
+
+        # ================== ② 低头 90°，锁定「正站着的方块」 ==================
+        if self.pair_stage == "LOOK":
+            pb = self.pitch_action(observation, PAIR_DOWN_PITCH)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            if name is None or name in NO_HIT:
+                print(f"[PAIR] step={self.step} 脚下是空气({name}) → 等落地", flush=True)
+                self.pair_stage, self.pair_wait = "DROP", PAIR_SETTLE
+                self.pair_last_y = y
+                return list(NOOP)
+            self.pair_target = (int(cur[0]), int(cur[1]), int(cur[2]))
+            self.pair_slot_y = int(cur[1])   # 本列这一层的 y：邻列要比它「不高于」才算同层
+            self.pair_mine = 0
+            self.pair_layer_y = y          # 本层开挖前的 y，用来判断「真的掉下去 1 格」
+            self.pair_stage = "MINE"
+            print(f"[PAIR] step={self.step} 本列目标 {name}@{dist:.2f} 格={self.pair_target} "
+                  f"（脚下，非估算）", flush=True)
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+
+        if self.pair_stage == "MINE":
+            if cur == self.pair_target and self.pair_mine < PAIR_MINE_MAX:
+                self.pair_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[PAIR] step={self.step} 本列那格已破（{self.pair_mine} 步）→ 复核脚下",
+                  flush=True)
+            self.pair_stage = "CHECK"
+            return list(NOOP)
+
+        # ================== ④ 低头复核脚下：不是实心就停手 ==================
+        if self.pair_stage == "CHECK":
+            pb = self.pitch_action(observation, PAIR_DOWN_PITCH)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            if name in ("lava", "water") or name is None or name in NO_HIT:
+                print(f"[PAIR] step={self.step} 脚下是 {name} → 停手（不往空洞/流体里降）",
+                      flush=True)
+                self.dig_failed, self.phase = True, "S0"
+                return list(NOOP)
+            c1, _ = self.pair_other_col(observation)
+            print(f"[PAIR] step={self.step} 脚下 {name}@{dist:.2f} 实心 → 挖邻列 c={c1}",
+                  flush=True)
+            self.pair_stage = "SIDE_TURN"
+            self.pair_pitch_deg = PAIR_SIDE_PITCH
+            return list(NOOP)
+
+        # ================== ③ 转向「另一列」，抬头直到准心离开本列 ==================
+        if self.pair_stage == "SIDE_TURN":
+            c1, want_yaw = self.pair_other_col(observation)
+            cur = observation["orientation"]["yaw"]
+            dyaw = (want_yaw - cur + 540) % 360 - 180
+            if abs(dyaw) > 7:
+                yb = max(-12, min(12, int(round(dyaw / 15))))
+                print(f"[PAIR] step={self.step} 转向另一列 c={c1} "
+                      f"yaw {cur:.0f}° → {want_yaw:.0f}°，准备挖邻列", flush=True)
+                return self.turn(yb)
+            self.pair_pitch_deg = PAIR_SIDE_PITCH
+            self.pair_stage = "SIDE_SWEEP"
+            return list(NOOP)
+
+        if self.pair_stage == "SIDE_SWEEP":
+            pb = self.pitch_action(observation, self.pair_pitch_deg)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            col = self.pair_col(observation)
+            hx, hz = hit.get("traced_block_x"), hit.get("traced_block_z")
+            hy = hit.get("traced_block_y")
+            on_own_col = hx is None or (int(hx), int(hz)) == col
+            if on_own_col:
+                if self.pair_pitch_deg <= PAIR_SIDE_MIN_PITCH:
+                    print(f"[PAIR] step={self.step} 抬头到 {self.pair_pitch_deg}° 仍在本列 "
+                          f"→ 邻列不可达，停手", flush=True)
+                    self.dig_failed, self.phase = True, "S0"
+                    return list(NOOP)
+                self.pair_pitch_deg -= 15
+                return list(NOOP)
+            # 准心已经离开本列了，但离开后命中的不一定就是「邻列同一层」那一格：
+            #   命中格比本列那层**高** → 是人身边的侧壁 / 草，先打掉再继续扫
+            #   命中格比本列那层**低** → 邻列这层已经是空的 → 两格通了，该下落
+            #   没命中                       → 邻列空 → 该下落
+            if name is None or name in NO_HIT:
+                print(f"[PAIR] step={self.step} 邻列没打到实体 → 本层两格已通，等下落",
+                      flush=True)
+                self.pair_stage, self.pair_wait = "DROP", PAIR_SETTLE
+                return list(NOOP)
+            gy = int(hy)
+            if self.pair_slot_y is not None and gy > self.pair_slot_y:
+                self.pair_target = (int(hx), gy, int(hz))
+                self.pair_mine = 0
+                self.pair_stage = "MINE_SIDE"
+                print(f"[PAIR] step={self.step} 邻列上方有挡路的 {name}@{dist:.2f} "
+                      f"格={self.pair_target} → 先打掉再扫", flush=True)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if self.pair_slot_y is not None and gy < self.pair_slot_y:
+                print(f"[PAIR] step={self.step} 邻列已低到 y={gy}（本列 {self.pair_slot_y}）"
+                      f"→ 本层两格已通，等下落", flush=True)
+                self.pair_stage, self.pair_wait = "DROP", PAIR_SETTLE
+                return list(NOOP)
+            self.pair_target = (int(hx), gy, int(hz))
+            self.pair_mine = 0
+            self.pair_stage = "MINE_SIDE"
+            print(f"[PAIR] step={self.step} 邻列目标 {name}@{dist:.2f} 格={self.pair_target} "
+                  f"俯仰={self.pair_pitch_deg}°（准心实际命中）", flush=True)
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+
+        if self.pair_stage == "MINE_SIDE":
+            if cur == self.pair_target and self.pair_mine < PAIR_MINE_MAX:
+                self.pair_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if self.pair_mine >= PAIR_MINE_MAX:
+                print(f"[PAIR] step={self.step} 邻列那格打了 {self.pair_mine} 步还没破 → 停手",
+                      flush=True)
+                self.dig_failed, self.phase = True, "S0"
+                return list(NOOP)
+            # 打完一格不急着下落：回到扫描，继续确认邻列这一层到底通没通
+            print(f"[PAIR] step={self.step} 邻列那格已破（{self.pair_mine} 步）→ 重扫邻列",
+                  flush=True)
+            self.pair_pitch_deg = PAIR_SIDE_PITCH
+            self.pair_stage = "SIDE_SWEEP"
+            return list(NOOP)
+
+        # ================== ⑤ 等下落 1 格 → 下一层 ==================
+        if self.pair_stage == "DROP":
+            if self.pair_layer_y is not None and y <= self.pair_layer_y - 0.4:
+                print(f"[PAIR] step={self.step} 落到 y={y:.2f} 圆石={cob} → 下一层",
+                      flush=True)
+                self.dig_y0 = y
+                self.pair_stage, self.pair_align, self.pair_mine = "ALIGN", 0, 0
+                self.pair_retry = 0
+                return list(NOOP)
+            if self.pair_wait > 0:
+                self.pair_wait -= 1
+                return list(NOOP)
+            # 两格都空了却没下落 → 站位没对上（可能还踩在第三格上）→ 重新对齐再挖。
+            # 绝不"换边去挖第三列"：那会把井挖成 3 格宽，且破坏「两格交界」这个前提。
+            self.pair_retry += 1
+            if self.pair_retry > PAIR_DROP_RETRY:
+                print(f"[PAIR] step={self.step} 连续 {self.pair_retry} 次没下落(y={y:.2f}) "
+                      f"→ 停手", flush=True)
+                self.dig_failed, self.phase = True, "S0"
+                return list(NOOP)
+            print(f"[PAIR] step={self.step} 没下落(y={y:.2f}) → 重新对齐再挖 "
+                  f"({self.pair_retry}/{PAIR_DROP_RETRY})", flush=True)
+            self.pair_stage, self.pair_align = "ALIGN", 0
+            return list(NOOP)
+
+        # 兜底：状态异常就回对齐，绝不静默空转
+        print(f"[PAIR] step={self.step} 未知子状态 {self.pair_stage} → 回 ALIGN", flush=True)
+        self.pair_stage = "ALIGN"
+        return list(NOOP)
+
+    # ======================================================================
+    # 【工作台事务】TABLE —— 井里放工作台的正确做法（用户方案 2026-11-11）
+    #
+    #   ① ALIGN   平移到「一格的正中心」站好（井里两格，人只占其中一格）
+    #   ② FACE    转头朝相邻那一格（另一格），准备把工作台放到那里
+    #   ③ AIM     用 aim_at 按坐标对准「邻格下面的地面块」，并核对准心真的命中它
+    #             —— 绝不用"埋头 50° 往脚前地面放"：井里脚前就是自己站的格，必败
+    #   ④ PLACE   发放置（[5]=6），下一回合用「工作台从背包消失」核对
+    #   ⑤ 合成由 CRAFT 阶段按背包推配方完成（3 圆石石镐 / 8 圆石熔炉）
+    #   ⑥ BREAK   合成完把工作台打掉（不拆就堵住下挖：那格永远挖不穿）
+    #   ⑦ RESTORE 走回原位、恢复朝向与俯仰，交给 PAIR 继续下降
+    # ======================================================================
+    def table_task(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        dist = hit.get("block_distance")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        px, py, pz = observation["position"]
+        yaw = observation["orientation"]["yaw"]
+        inv = self.inv_counts(observation)
+
+        # ---------- 初始化：确定 a / b 两格 ----------
+        if self.tbl_stage in (None, "ALIGN") and self.tbl_a is None:
+            gx, gz = self.pair_frac(observation["position"])
+            self.tbl_axis = 0 if abs(gx) <= abs(gz) else 1
+            coord = px if self.tbl_axis == 0 else pz
+            # a = 人**实际所在**的那一格（floor）。不能用 round：
+            # 人在 -5.31 时 round 给 -5，但他实际在 -6 格，之后要平移的目标格就错了 0.8 格。
+            c0 = int(math.floor(coord))
+            # 站到 c0 这一格的正中心；邻格先取 c0-1，放不下再换 c0+1（见 AIM 的换侧）
+            self.tbl_a, self.tbl_b = c0, c0 + self.tbl_side
+            base = int(math.floor(py))
+            self.tbl_floor_y = base - 1
+            self.tbl_home = (px, pz)
+            self.tbl_home_yaw = yaw
+            self.tbl_tries, self.tbl_break, self.tbl_restore = 0, 0, 0
+            self.tbl_mine = 0
+            print(f"[TABLE] step={self.step} 开事务 axis={'x' if self.tbl_axis == 0 else 'z'} "
+                  f"站格 a={self.tbl_a} 放格 b={self.tbl_b} b 的地面 y={self.tbl_floor_y} "
+                  f"原位=({px:.2f},{pz:.2f}) yaw={yaw:.0f}°", flush=True)
+
+        if self.tbl_stage is None:
+            self.tbl_stage = "ALIGN"
+
+        # ---------- ① ALIGN：先把朝向摆成「垂直于交界轴」，再平移到 a 格正中心 ----------
+        # 朝向必须垂直于交界轴：左右平移是按当前朝向解释的，朝向要是沿着交界轴，
+        # 平移就会跑到另一条轴上，残差永远不变（实测死循环到步数上限）。
+        if self.tbl_stage == "ALIGN":
+            cand = (0.0, 180.0) if self.tbl_axis == 0 else (90.0, 270.0)
+            want_yaw = min(cand, key=lambda c: abs((c - yaw + 540) % 360 - 180))
+            dyaw = (want_yaw - yaw + 540) % 360 - 180
+            if abs(dyaw) > 7:
+                yb = max(-12, min(12, int(round(dyaw / 15))))
+                print(f"[TABLE] step={self.step} 摆正朝向（垂直于交界轴）yaw {yaw:.0f}° → "
+                      f"{want_yaw:.0f}°", flush=True)
+                return self.turn(yb)
+            coord = px if self.tbl_axis == 0 else pz
+            gap = coord - (self.tbl_a + 0.5)
+            # 平移被地形挡住时残差永远不变。此时**绝不能硬放**——人不在 a 格上，
+            # b 格就会推成自己脚底下那格，放置必然失败（实测无限重试）。
+            cur_gap = round(gap, 2)
+            if self.tbl_last_gap == cur_gap:
+                self.tbl_stuck += 1
+            else:
+                self.tbl_stuck = 0
+            self.tbl_last_gap = cur_gap
+            if self.tbl_stuck >= 3:
+                print(f"[TABLE] step={self.step} 站不到 a 格中心（残差={gap:+.2f} 不变）"
+                      f"→ 放弃这次事务", flush=True)
+                self.tbl_stuck = 0
+                self.tbl_fail += 1
+                if self.tbl_fail >= 3:
+                    self.table_gave_up = True
+                    print(f"[TABLE] step={self.step} 连续 {self.tbl_fail} 次失败 → 本局不再放工作台",
+                          flush=True)
+                self.tbl_stage, self.tbl_a, self.tbl_home = None, None, None
+                self.tbl_home_yaw = None
+                self.phase = "CRAFT"
+                return list(NOOP)
+            if abs(gap) <= PAIR_ALIGN_TOL or self.tbl_tries >= 14:
+                print(f"[TABLE] step={self.step} 已站 a 格中心 coord={coord:.2f} → 转头朝 b",
+                      flush=True)
+                self.tbl_tries = 0
+                self.tbl_stuck = 0
+                self.tbl_last_gap = None
+                self.tbl_stage = "FACE"
+                return list(NOOP)
+            self.tbl_tries += 1
+            print(f"[TABLE] step={self.step} 平移站到 a 格中心 残差={gap:+.2f}", flush=True)
+            return self.pair_strafe(observation, self.tbl_axis, gap)
+
+        # ---------- ② FACE：转头朝 b 格 ----------
+        if self.tbl_stage == "FACE":
+            if self.tbl_axis == 0:
+                dx, dz = (self.tbl_b + 0.5) - px, 0.0
+            else:
+                dx, dz = 0.0, (self.tbl_b + 0.5) - pz
+            want_yaw = math.degrees(math.atan2(-dx, dz)) % 360
+            dyaw = (want_yaw - yaw + 540) % 360 - 180
+            if abs(dyaw) > 7:
+                yb = max(-12, min(12, int(round(dyaw / 15))))
+                print(f"[TABLE] step={self.step} 转头朝 b：yaw {yaw:.0f}° → {want_yaw:.0f}°",
+                      flush=True)
+                return self.turn(yb)
+            self.tbl_stage = "AIM"
+            return list(NOOP)
+
+        # ---------- ③ AIM：按坐标对准 b 格下方的地面块 ----------
+        if self.tbl_stage == "AIM":
+            # 草 / 花 / 藤蔓会先把射线吃掉（地表实测：准心打到的是一株 grass，不是地面）
+            if name in PASSABLE:
+                print(f"[TABLE] step={self.step} 挡视线的 {name} → 先打掉", flush=True)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            tgt = ((self.tbl_b, self.tbl_floor_y, int(math.floor(pz))) if self.tbl_axis == 0
+                   else (int(math.floor(px)), self.tbl_floor_y, self.tbl_b))
+            # 用户方案的前提是「另一格是空的」。若 b 格同层有实体挡着，
+            # 射线根本照不到它下面的地面，必须先把它挖空（否则永远对不准）。
+            b_same = ((self.tbl_b, self.tbl_floor_y + 1, int(math.floor(pz)))
+                      if self.tbl_axis == 0
+                      else (int(math.floor(px)), self.tbl_floor_y + 1, self.tbl_b))
+            if cur == b_same and self.tbl_mine < 30:
+                self.tbl_mine += 1
+                if self.tbl_mine == 1:
+                    print(f"[TABLE] step={self.step} b 格 {b_same} 不是空的（{name}）"
+                          f"→ 先挖空它", flush=True)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            yb, pb = EnvPerception.aim_at(observation, *tgt)
+            if yb != 0 or pb != 12:
+                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+            if cur != tgt:
+                self.tbl_tries += 1
+                if self.tbl_tries > 12:
+                    print(f"[TABLE] step={self.step} 对不准 b 的地面（准心={name}@{dist} "
+                          f"目标={tgt}）→ 换一侧再试", flush=True)
+                    self.tbl_stage = None
+                    self.tbl_a = None
+                    self.tbl_tries = 0
+                    self.tbl_mine = 0
+                    self.tbl_side = -self.tbl_side     # a-1 放不下就换 a+1
+                    self.tbl_fail += 1
+                    if self.tbl_fail >= 4:
+                        self.table_gave_up = True
+                        print(f"[TABLE] step={self.step} 连续 {self.tbl_fail} 次事务失败 "
+                              f"→ 本局不再放工作台", flush=True)
+                    self.phase = "CRAFT"
+                    return list(NOOP)
+                return list(NOOP)
+            slot = self.slot_of(observation, "crafting_table")
+            if slot is None:
+                print(f"[TABLE] step={self.step} 背包里没有工作台 → 停", flush=True)
+                self.tbl_stage, self.tbl_a = None, None
+                self.phase = "CRAFT"
+                return list(NOOP)
+            self.tbl_tries = 0
+            self.tbl_stage = "PLACE"
+            self.tables_before = inv.get("crafting_table", 0)
+            self.place_pending = True
+            print(f"[TABLE] step={self.step} 对准 b 的地面 {name}@{dist:.2f} 目标={tgt} → 放置 "
+                  f"slot={slot}", flush=True)
+            return [0, 0, 0, 12, 12, 6, 0, slot]
+
+        # ---------- ④ VERIFY：工作台真的从背包消失了才算放好 ----------
+        if self.tbl_stage == "PLACE":
+            self.tbl_stage = "VERIFY"
+            return list(NOOP)
+
+        if self.tbl_stage == "VERIFY":
+            if inv.get("crafting_table", 0) < self.tables_before:
+                self.placed_table = True
+                # 工作台坐标由「对准的那一格 + 顶面法线」推出：目标格是 b 格下方地面，
+                # 方块落在它正上方，也就是人脚所在的那一层。
+                base = int(math.floor(py))
+                if self.tbl_axis == 0:
+                    self.table_pos = (self.tbl_b, base, int(math.floor(pz)))
+                else:
+                    self.table_pos = (int(math.floor(px)), base, self.tbl_b)
+                # 用户定死：工作台**所有情况下**都是「合成完后破坏回收」。
+                self.need_teardown = True
+                self.place_pending = False
+                print(f"[TABLE] step={self.step} 工作台已落地（背包 "
+                      f"{self.tables_before}→{inv.get('crafting_table', 0)}）"
+                      f"→ 交给合成，合成完再拆", flush=True)
+                self.tbl_stage, self.tbl_a = None, None
+                self.phase = "CRAFT"
+                return list(NOOP)
+            print(f"[TABLE] step={self.step} 放置没生效（工作台还在背包）→ 重试", flush=True)
+            self.tbl_fail += 1
+            if self.tbl_fail >= 3:
+                self.table_gave_up = True
+                print(f"[TABLE] step={self.step} 放置连续 {self.tbl_fail} 次无效 → 本局不再放工作台",
+                      flush=True)
+                self.tbl_stage, self.tbl_a, self.tbl_home = None, None, None
+                self.tbl_home_yaw = None
+                self.phase = "CRAFT"
+                return list(NOOP)
+            self.tbl_stage = "AIM"
+            return list(NOOP)
+
+        # ---------- ⑥ BREAK：把工作台打掉（不拆会堵死下挖） ----------
+        if self.tbl_stage == "BREAK":
+            # 目标格必须沿用「放置时」记下的 b —— 拆的时候人已经站在 a 格中心，
+            # 用 round(px) 重新推导会得到隔壁一格（实测把 b 从 -7 推成了 -6）。
+            if self.tbl_b is None or self.tbl_axis is None:
+                gx, gz = self.pair_frac(observation["position"])
+                self.tbl_axis = 0 if abs(gx) <= abs(gz) else 1
+                c0 = int(math.floor(px if self.tbl_axis == 0 else pz))
+                self.tbl_a, self.tbl_b = c0, c0 + self.tbl_side
+            if self.tbl_home is None:
+                self.tbl_home = (px, pz)
+            if self.tbl_home_yaw is None:
+                self.tbl_home_yaw = yaw
+            self.tbl_break = self.tbl_break or 0
+            tgt = ((self.tbl_b, int(math.floor(py)), int(math.floor(pz)))
+                   if self.tbl_axis == 0
+                   else (int(math.floor(px)), int(math.floor(py)), self.tbl_b))
+            # 背包里已经没有工作台 = 之前放的那张没落住/已被拆 → 收尾
+            yb, pb = EnvPerception.aim_at(observation, *tgt)
+            if yb != 0 or pb != 12:
+                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+            if name == "crafting_table":
+                self.tbl_break += 1
+                if self.tbl_break > 80:
+                    print(f"[TABLE] step={self.step} 工作台打不破 → 放弃拆卸", flush=True)
+                    self.tbl_stage, self.tbl_a = None, None
+                    self.need_teardown = False
+                    self.phase = "PAIR"
+                    return list(NOOP)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[TABLE] step={self.step} 工作台已拆（{self.tbl_break} 步）→ 复位", flush=True)
+            self.tbl_stage = "RESTORE"
+            return list(NOOP)
+
+        # ---------- ⑦ RESTORE：先转回原朝向，再走回原位 ----------
+        # 顺序不能反：左右平移是按**当前朝向**解释的，朝向不先回正，
+        # 平移就会跑到另一条轴上（实测把人从 z=242 挪到 z=200）。
+        if self.tbl_stage == "RESTORE":
+            want = self.tbl_home_yaw if self.tbl_home_yaw is not None else yaw
+            dyaw = (want - yaw + 540) % 360 - 180
+            if abs(dyaw) > 7:
+                yb = max(-12, min(12, int(round(dyaw / 15))))
+                print(f"[TABLE] step={self.step} 复位：朝向 {yaw:.0f}° → {want:.0f}°", flush=True)
+                return self.turn(yb)
+            if self.tbl_home is not None:
+                coord = px if self.tbl_axis == 0 else pz
+                home_c = self.tbl_home[0] if self.tbl_axis == 0 else self.tbl_home[1]
+                gap = coord - home_c
+                if abs(gap) > PAIR_ALIGN_TOL:
+                    self.tbl_restore += 1
+                    if self.tbl_restore <= 20:
+                        print(f"[TABLE] step={self.step} 复位：平移回原位 残差={gap:+.2f}",
+                              flush=True)
+                        return self.pair_strafe(observation, self.tbl_axis, gap)
+                    # 复位被地形挡住（1 格台阶没有自动跳跃）→ 不死磕，交给 PAIR 重新对齐
+                    print(f"[TABLE] step={self.step} 复位被挡住 残差={gap:+.2f} → 放弃精确复位",
+                          flush=True)
+            print(f"[TABLE] step={self.step} 已复位 ({px:.2f},{pz:.2f}) yaw={yaw:.0f}° "
+                  f"→ 继续下挖", flush=True)
+            self.placed_table = False
+            self.need_teardown = False
+            self.tbl_stage, self.tbl_a, self.tbl_home = None, None, None
+            self.tbl_home_yaw = None
+            self.phase = "PAIR"
+            return list(NOOP)
+
+        print(f"[TABLE] step={self.step} 未知子状态 {self.tbl_stage} → 退出事务", flush=True)
+        self.tbl_stage, self.tbl_a = None, None
+        self.phase = "CRAFT"
+        return list(NOOP)
+
+    # ---------- 小工具 ----------
+    def is_wood(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+        return hit.get("block_name") in WOODS and hit.get("block_distance", 99) <= LOCK_DIST
+
+    def lock(self, observation):
+        hit = observation["crosshair_hit"]
+        self.target = (hit["traced_block_x"], hit["traced_block_y"], hit["traced_block_z"])
+        self.phase = "S2"
+        print(f"[NAV] step={self.step} LOCK {self.target} dist={hit['block_distance']:.2f}", flush=True)
+
+    def window_moved(self):
+        if len(self.pos_hist) < 6:
+            return None
+        (x0, z0), (x1, z1) = self.pos_hist[-6], self.pos_hist[-1]
+        return math.hypot(x1 - x0, z1 - z0)
+
+    def has_log(self, observation):
+        return any(item.get("item_id") in ("log", "log2")
+                   for item in observation.get("inventory") or [])
+
+    @staticmethod
+    def turn(bins):
+        return [0, 0, 0, 12, 12 + max(-12, min(12, bins)), 0, 0, 0]
+
+    @staticmethod
+    def aim(yaw_bins, pitch_bins):
+        return [0, 0, 0, pitch_bins, 12 + max(-12, min(12, yaw_bins)), 0, 0, 0]

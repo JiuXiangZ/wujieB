@@ -1,0 +1,11 @@
+{
+  "model": {
+    "name": "",
+    "api_url": "",
+    "api_key": ""
+  },
+  "agent": {
+    "model_interval": 5,
+    "max_output_tokens": 192
+  }
+}

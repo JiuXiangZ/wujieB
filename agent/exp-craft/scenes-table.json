@@ -1,0 +1,22 @@
+[
+  {
+    "id": "table-44",
+    "label": "PAIR table transaction seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 400,
+    "goals": ["stone_pickaxe", "furnace"],
+    "objective_labels": ["stone_pickaxe", "furnace"],
+    "initial_inventory": [
+      { "slot": "mainhand", "name": "wooden_pickaxe", "variant": 0, "quantity": 1 },
+      { "slot": 1, "name": "crafting_table", "variant": 0, "quantity": 1 },
+      { "slot": 2, "name": "cobblestone", "variant": 0, "quantity": 11 },
+      { "slot": 3, "name": "stick", "variant": 0, "quantity": 4 }
+    ],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]

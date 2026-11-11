@@ -1,0 +1,47 @@
+[
+  {
+    "id": "nav-s42",
+    "label": "导航 v1+跳跃 · seed 42",
+    "task_id": "open-ended",
+    "world_seed": 42,
+    "max_steps": 500,
+    "goals": ["log"],
+    "objective_labels": ["获得原木"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 42,
+    "mode": "tutorial"
+  },
+  {
+    "id": "nav-s43",
+    "label": "导航 v1+跳跃 · seed 43",
+    "task_id": "open-ended",
+    "world_seed": 43,
+    "max_steps": 500,
+    "goals": ["log"],
+    "objective_labels": ["获得原木"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 43,
+    "mode": "tutorial"
+  },
+  {
+    "id": "nav-s44",
+    "label": "导航 v1+跳跃 · seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 500,
+    "goals": ["log"],
+    "objective_labels": ["获得原木"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]

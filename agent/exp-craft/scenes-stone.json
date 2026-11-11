@@ -1,0 +1,17 @@
+[
+  {
+    "id": "stone-44",
+    "label": "下挖取石验证 · seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 1500,
+    "goals": ["wooden_pickaxe", "cobblestone"],
+    "objective_labels": ["制作木镐", "开采圆石"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]
