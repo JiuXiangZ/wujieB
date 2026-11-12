@@ -34,3 +34,5 @@ probe-p2.zip
 gh-proxy.log
 gh-proxy.err
 hosts.bak-*
+
+run/
