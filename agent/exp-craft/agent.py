@@ -56,7 +56,7 @@ LEASH = 30.0         # 离出生点超过这个距离就先回撤
 # ---- 视觉方向 ----
 FOV_HALF = 35.0      # 水平半视角（度）：画面最左/最右约等于 ±35°
 REASK_STEPS = 8      # v3.0：每 8 步重问一次（token 不计分，宁可多问）
-REASK_MAX = 12       # v3.0：最多复核 12 次（配合 max_calls=40）
+REASK_MAX = 200      # 2026-11-12 由 12 提高：配合 max_calls=300，token 不计分、多问是净收益
 S1_WALK_MAX = 120    # S1 单次连续走路上限（约 26 米）
 S1_TOTAL_MAX = 200   # S1 累计上限，超过才回 S0
 # 搜索波段：仰 30° / 水平 / 俯 20°；正数=低头，负数=抬头
@@ -87,7 +87,8 @@ TRI_MAX_DIST = 45.0  # 交点超过这个距离认为是噪声放大，丢弃
 TRI_MAX_RESID = 0.25 # 交点离每条射线的偏差 ≤ 距离的 25%，否则说明射线互相矛盾
 # ---- 专注：破坏/清障/挖台阶期间屏蔽一切其他触发，直到动作完成 ----
 FOCUS_PHASES = ("S3", "CLEAR", "STAIR")
-FOCUS_LOCK = 60      # 进入专注时给的上限步数，防止死循环
+FOCUS_LOCK = 120     # 进入专注时给的上限步数。必须 ≥ 单块最慢的破坏时间：
+                     # 徒手砍木头要约 60 步（实测 61），原来 60 会在快砍断时放手、打断工作。
 # ---- 丢失重捕：贴太近看不到时，退几步再看 ----
 BACK_STEPS = 6       # 后退 6 步 ≈ 1.3 米
 BACK_MAX = 2         # 一局最多重捕 2 轮
@@ -115,6 +116,7 @@ PLACE_REACH = 3.0             # 准心命中不超过这个距离才认为「可
 PICK_MAX = 40                 # PICK 阶段总步数上限，防止追着掉落点无限游走
 S2_MAX = 60                   # 对准阶段步数上限，防止看得见够不到时无限前进
 S3_MAX = 60                   # 挖掘阶段「够不到就走近」的步数上限
+STALL_MAX = 40                # 看门狗：连续多少步「动作一样 + 位置没变」就判定空转并强制换阶段
 
 # ============ 下挖参数 ============
 DIG_MAX = 500                 # 下挖步数上限，防止无限挖
@@ -130,12 +132,31 @@ PAIR_TARGET_FRAC = 0.0   # 「两格交界」那一轴的坐标小数部分：0.
 PAIR_CENTER_FRAC = 0.5   # 另一轴要落在格中心：这样 AABB 只跨两列 × 一列，井恰好 2 格宽
                          # （若两轴都在 .0 上，人就跨 4 格，得挖 4 格才掉 —— 自检台实测）
 PAIR_ALIGN_TOL = 0.16    # 对齐容差（格）：一次平移 0.216，取 0.16 可收敛不震荡
-PAIR_ALIGN_MAX = 16      # 对齐最多走多少步；超了就直接开挖（并打日志说明）
+PAIR_EDGE_SAFE = 0.30    # 「非交界轴」离最近方块边界至少要有这么远，AABB 才只占一列。
+                         # 注意格中心有 +0.5 和 −0.5 两种等价写法，判据只看绝对值。
+PAIR_ALIGN_MAX = 16      # 对齐最多走多少步；超了→再对齐一轮（绝不硬挖）
+PAIR_ALIGN_ROUNDS = 3    # 对齐最多重来几轮；仍不成 → 停手（用户定：对齐稳定后才施工）
 PAIR_DROP_RETRY = 3      # 「两格都空了却没下落」最多重对齐几次，超了停手（不瞎挖第三列）
 PAIR_DOWN_PITCH = 90     # 「看脚下」的俯仰绝对角（低头 90° 时准心读数 = 眼高 1.62）
 PAIR_SIDE_PITCH = 90     # 挖邻列时从 90° 起步，逐步抬头直到准心离开本列
 PAIR_SIDE_MIN_PITCH = 45 # 抬头到它仍在本列 → 邻列不可达，停手（不瞎挖）
-PAIR_MINE_MAX = 40       # 单个方块最多攻击步数
+PAIR_MINE_MAX = 100      # 单个方块最多攻击步数（2026-11-12 由 40 提高：
+                         # 木头徒手约 3 秒 = 60 tick，40 步只有 2 秒，树干打不破）
+PAIR_BLOCKER_MAX = 4     # 第二格上方最多先清掉几块挡路的（防止无限清）
+DIG_RETRY_STEPS = 150    # 挖矿停手后，隔多少步允许重试（不再一局永久放弃）
+DIG_MAX_RETRIES = 6      # 挖矿最多重试几轮
+PAIR_TARGET_Y = 52       # 下矿目标深度（2026-11-12 [我] 定 52）：
+                         # 铁矿 Y0–64 均匀分布，y≥64 没有；y<11 的洞穴/峡谷被岩浆灌满
+                         # → 52 既在富集带内、又远离岩浆带，竖井步数也省
+IRON_NEED = 3            # 铁镐要 3 个铁锭 → 3 个铁矿石
+TUN_MINE_MAX = 100       # 水平矿道：单个方块最多攻击步数
+TUN_RETREAT_MAX = 4      # 回退循环最多几轮（每轮沿来路退 3 格）
+TUN_RETREAT_CELLS = 3    # 每轮回退几格
+TUN_NO_ORE_MAX = 20      # 连续挖多少格没见矿就换方向
+TUN_MAX_STEPS = 6000     # 水平矿道总步数上限（2026-11-12 由 1500 提高：
+                         # 1500 步只够挖 30 格，撞矿概率太低；正式局无步数上限，
+                         # 受 3600 秒约束，6000 步 ≈ 130 格）
+PICK_RANK = {"wooden_pickaxe": 1, "stone_pickaxe": 2, "iron_pickaxe": 3}
 PAIR_SETTLE = 10         # 挖完 / 待落地的观察步数上限
 PAIR_MAX_STEPS = 1400    # PAIR 单次下挖的步数上限（与旧模块的 DIG_MAX 分开）
                          # 实测每层约 55~70 步、11 个圆石约需 800 步，DIG_MAX=500 会提前停
@@ -224,7 +245,8 @@ ESCAPE_ACTIONS = {
 }
 ESCAPE_STEPS = 8      # 选中一个动作后连做几步，再交回主循环
 ESCAPE_MINE_STEPS = 26  # 「挖掘」要够挖掉一格（草/泥土徒手约 15~20 tick）
-ESCAPE_MAX_ASKS = 8   # 一局最多问几次（防止把 token 预算烧在脱困上）
+ESCAPE_MAX_ASKS = 120  # 一局最多问几次脱困（2026-11-12 由 8 提高：8 次在开局几百步就烧光，
+                       # 之后 132 次脱困全部退化成「本地右转 30°」→ 原地打转）
 
 DISCOVER_PROMPT = """你在 Minecraft 里找树（树干=棕色或白色的木头方块，树冠=绿色叶子）。
 看这张第一人称截图，只输出一个 JSON，不要解释：
@@ -483,24 +505,69 @@ class Agent:
         # ---- 下挖（DIG）----
         self.dig_steps = 0          # DIG 已消耗步数
         self.dig_probe = 0          # DIG 是否打印过首帧
-        self.dig_failed = False     # DIG 失败过就不再自动重入（防止 S0↔DIG 死循环）
+        self.dig_failed = False     # 本次挖矿是否已停手（若干步后允许重试，不再一局永久放弃）
+        self.dig_fail_at = None     # 停手时的步号
+        self.dig_retries = 0        # 挖矿已重试轮数
+        self.iron_done = False      # 是否已降到目标深度（⑤）
+        self.iron_ready = False     # 是否站在目标深度、等待水平矿道（⑥）
+        self.iron_wait_n = 0        # 目标深度等待计数（只为打日志）
+        # ---- 水平矿道（TUNNEL，⑥）----
+        self.tun_stage = None       # None / LEVEL / AIM_A / MINE_A / AIM_B / MINE_B / FLOOR / ADVANCE / TURN
+        self.tun_block = None       # 当前要挖的「上格」A
+        self.tun_axis = None        # 前进轴：0 = x，1 = z
+        self.tun_sign = 0           # 前进方向：+1 / -1
+        self.tun_mine = 0           # 当前方块已攻击步数
+        self.tun_done_blocks = 0    # 已掘进格数
+        self.tun_no_ore = 0         # 连续无矿格数
+        self.tun_dead = set()       # 已作废的 (轴, 方向)
+        self.tun_turns = 0          # 换向次数
+        self.tun_steps = 0          # 矿道累计步数
+        self.tun_entry = None       # 走进新格前的坐标（判轴用）
+        self.tun_scan = []          # 待顺手看一眼的格子（左壁/右壁/地板）
+        self.tun_scan_i = 0         # 扫壁子步骤 0~3
+        self.tun_scan_seen = []     # 扫到的 (方块名, 坐标)
+        self.tun_ore_try = 0        # 对准侧壁铁矿已尝试步数
+        self.tun_center_try = 0     # 居中已尝试步数
+        self.tun_clear = None       # 挡在矿道里、需要先挖掉的方块
+        self.tun_clear_n = 0        # 本格已清过几次挡路块
+        self.tun_ore = None         # 扫描发现的铁矿坐标
+        # ---- 水平矿道 v2（按 [我] 2026-11-12 口径重写）----
+        self.tun_v2_stage = None    # LEVEL / SCAN / ORE_AIM / ORE_MINE / AIM_U / MINE_U /
+                                    # AIM_L / MINE_L / FLOOR / CENTER / ADVANCE / CLEAR /
+                                    # BRANCH / RETREAT
+        self.tun_hdir = (0, 1)      # 当前掘进方向（单位向量，只有一个非零）
+        self.tun_base_yaw = 0.0     # 扫描用的基准朝向
+        self.tun_path = []          # 走过的格子（回退用）
+        self.tun_seen = []          # 本轮 8 向读数
+        self.tun_branch_i = 0       # 分支循环走到第几步
+        self.tun_retreat_round = 0  # 回退循环已进行几轮
+        self.tun_lower = None       # 当前「下格」坐标
+        self.tun_target = None      # 已固定下来的目标格（列坐标），防止目标随人移动
+        self.stall = 0              # 看门狗：连续「动作+位置都没变」的步数
+        self.stall_act = None
+        self.stall_pos = None
+        self.craft_none = 0         # 配方推不出来时的短等次数（不无限等）
         self.dig_y0 = None          # 上一层的 y，用于判断「挖了有没有真的下去」
         self.dig_march = 0          # 结算阶段还需前进几步
         self.dig_stage = "CHECK"    # CHECK / READ / MINE / SETTLE
         self.dig_target = None      # 当前目标格 (bx,by,bz)
         self.dig_target_name = None # 目标格方块名（判断是否非实体，如草丛）
         # ---- PAIR（第三种下矿法：两格交界下挖）----
-        self.pair_stage = "ALIGN"   # ALIGN / LOOK / MINE / CHECK / SIDE_TURN /
-                                    # SIDE_SWEEP / MINE_SIDE / DROP
+        self.pair_stage = "ALIGN"   # ALIGN / LOOK / MINE / CHECK / AIM_SIDE /
+                                    # MINE_SIDE / CHECK_SIDE / RESET / DROP
         self.pair_align = 0         # 对齐已平移步数
+        self.pair_align_rounds = 0  # 对齐已重来的轮数（超限就再一轮，绝不硬挖）
         self.pair_side = 1          # 保留字段：邻列朝向由 pair_other_col() 按几何反算，不用它
         self.pair_mine = 0          # 当前方块已攻击步数
         self.pair_wait = 0          # 待落地观察步数
         self.pair_last_y = None     # 待落地前的 y
-        self.pair_pitch_deg = 90    # SIDE_SWEEP 当前俯仰绝对角
+        self.pair_pitch_deg = 90    # 保留字段（旧 SIDE_SWEEP 用，现行主路径不再用它扫）
         self.pair_retry = 0         # 「两格都空了却没下落」的累计次数
         self.pair_layer_y = None    # 本层开挖前的 y（判断是否真的下降了一层）
-        self.pair_slot_y = None     # 本列正在挖的那一层的 y（邻列要以它为基准比高低）
+        self.pair_slot_y = None     # 本列正在挖的那一层的 y
+        self.pair_target2 = None    # 第二格坐标（由第一格 + 跨列几何算出，不靠转 90° 扫）
+        self.pair_block = None      # 当前正在挖的那一格（可能是第二格，也可能是它上面的挡路块）
+        self.pair_blockers = 0      # 本层已清掉的挡路块数量
         # ---- 工作台事务（井里放 → 合成 → 拆 → 复位）----
         self.tbl_stage = None       # None / ALIGN / FACE / AIM / PLACE / VERIFY / BREAK / RESTORE
         self.tbl_axis = 0           # 交界所在的轴：0=x，1=z
@@ -519,6 +586,7 @@ class Agent:
         self.tbl_fail = 0           # 事务失败次数（对齐失败 / 放置无效）
         self.table_gave_up = False  # 事务连续失败后不再尝试（防止无限重试）
         self.table_pos = None       # 已放置工作台的方块坐标（合成前要对准它）
+        self.tbl_ground = None      # 放置时被对准的那一格（工作台在它正上方）
         self.need_teardown = False  # 工作台放在井里，合成完必须拆掉（否则堵住下挖）
         self.pair_base_yaw = None   # 基准朝向（轴线按它定义，每层摆回它）
         self.pair_target = None     # 当前目标格（一律取自准心 traced_block）
@@ -538,8 +606,40 @@ class Agent:
 
         if self.done:
             return list(NOOP)
+
+        # ---- 看门狗：防「静默黑洞」 ----
+        # 症状（seed 42 实测）：准心指着木头、对准量算出来是 0，某个阶段就一直发 NOOP，
+        # 位置不动、日志一行不打，剩下 3292 步全废。这里用「动作与位置都没变」做通用检测：
+        # 一旦连续 STALL_MAX 步没变化，就打印现场（阶段 / 准心 / 坐标）并强制回 S0 重决策。
+        prev_act = observation.get("last_action")
+        prev_list = prev_act.get("action") if isinstance(prev_act, dict) else prev_act
+        # 正在攻击方块时不算空转：砍一格木头本来就要 60 步左右，位置不动是正常的，
+        # 而且「方块还剩多少」在观测里看不到 —— 这种情况交给 S3 自己的攻击上限管。
+        attacking = (isinstance(prev_list, list) and len(prev_list) == 8
+                     and prev_list[5] == 3)
+        pos_key = (round(pos[0], 1), round(pos[1], 1), round(pos[2], 1))
+        if attacking or self.phase == "IRON":
+            # 攻击方块时位置本来就不动；IRON 是「已到目标深度、等水平矿道」的占位阶段，
+            # 两者都不算空转（否则看门狗会把它从 IRON 踢回 S0 去砍树）。
+            self.stall = 0
+        elif prev_act is not None and prev_act == self.stall_act and pos_key == self.stall_pos:
+            self.stall += 1
+        else:
+            self.stall = 0
+        self.stall_act, self.stall_pos = prev_act, pos_key
+        if self.stall >= STALL_MAX:
+            hit_dbg = observation.get("crosshair_hit") or {}
+            print(f"[WATCHDOG] step={self.step} 连续 {STALL_MAX} 步动作与位置都没变 → "
+                  f"阶段={self.phase} 动作={prev_act} 准心={hit_dbg.get('block_name')}"
+                  f"@{hit_dbg.get('block_distance')} pos=({pos_key[0]},{pos_key[1]},{pos_key[2]})"
+                  f" → 强制回 S0", flush=True)
+            self.stall = 0
+            self.phase, self.focus, self.walk = "S0", 0, 0
+            self.wood_cool_until = 0
+            self.attack, self.reaim = 0, 0
+            return list(self.turn(2))
         # v3.3：迷你规划层。挖矿类阶段自己管自己的退出，其余阶段每步都由背包重新决定。
-        if self.phase not in ("DIG", "PAIR", "TABLE"):
+        if self.phase not in ("DIG", "PAIR", "TABLE", "IRON", "TUNNEL"):
             auto = self.auto_phase(observation)
             if auto is not None and auto != self.phase:
                 print(f"[NAV] step={self.step} 规划 → {auto}", flush=True)
@@ -626,6 +726,7 @@ class Agent:
                    "STAIR": self.stair, "BACK": self.back_off, "CRAFT": self.craft,
                    "DIG": self.dig_alt, "WIDEN": self.widen,
                    "PAIR": self.dig_pair, "TABLE": self.table_task,
+                   "TUNNEL": self.tunnel_v2, "IRON": self.iron_wait,
                    "ESCAPE": self.escape_ask}[self.phase]
         # 硬约束：任何阶段内部异常都不能打死整局（框架不接 act 的异常）。
         # 出错就记下来、退回 S0、发 NOOP 继续跑。
@@ -1454,6 +1555,716 @@ class Agent:
             need += FURNACE_NEED
         return need
 
+    def best_pickaxe(self, observation):
+        """背包里最好的镐 (slot, name)；没有则 (None, None)。"""
+        best = (None, None)
+        for row in observation.get("inventory") or []:
+            name = row.get("item_id")
+            if name in PICK_RANK:
+                if best[1] is None or PICK_RANK[name] > PICK_RANK[best[1]]:
+                    best = (row.get("slot"), name)
+        return best
+
+    def ensure_pickaxe(self, observation):
+        """手里不是最好的镐就换（石 > 木）。返回要发的装备动作，或 None（不用换）。
+
+        2026-11-12：原来只在「手上没有任何镐」时才装备，导致合出石镐后
+        还一直拿木镐挖（挖石头慢 3 倍）。
+        """
+        slot, name = self.best_pickaxe(observation)
+        if name is None:
+            return None
+        have = self.equipped_name(observation)
+        if have in PICK_RANK and PICK_RANK[have] >= PICK_RANK[name]:
+            return None
+        print(f"[DIG] step={self.step} 换镐 {have} → {name} slot={slot}", flush=True)
+        return [0, 0, 0, 12, 12, 5, 0, slot]
+
+    # ================= ⑥ 水平矿道 v2（按 [我] 2026-11-12 口径）=================
+    # 每到一个新格：①8 向读数找矿（转视角 = 核验该相对位置的方块）→ ②挖面前上格+下格
+    # → ③按坐标核验地板 → ④居中走进去。
+    # 地板核验失败时按【分支循环】换向；分支走完进【回退循环】：沿来路退 3 格再试。
+    TUN_SCAN_SEQ = (
+        (0, 0),      # 0 前方平视      （走进去后先看正前方）
+        (-6, 0),     # 1 左转 90°
+        (-6, 45),    # 2 下转 45°（左下方）
+        (0, 0),      # 3 右转 90° 回前方
+        (6, 0),      # 4 右转 90° 朝右
+        (6, -45),    # 5 上转 45°（右上方）
+        (0, 0),      # 6 回调平视
+        (0, -90),    # 7 抬头看头顶
+        (0, 90),     # 8 低头看脚底
+        (0, 0),      # 9 回平视
+    )
+    TUN_BRANCH = (6, -12, -6, 6, -12, -6)   # 分支循环的转向序列（±15° 档位）
+
+    def _tun_yaw_of(self, heading):
+        dx, dz = heading
+        if dx == 1:
+            return 270.0
+        if dx == -1:
+            return 90.0
+        return 0.0 if dz == 1 else 180.0
+
+    def _tun_heading_of(self, yaw_deg):
+        y = math.radians(yaw_deg)
+        fx, fz = -math.sin(y), math.cos(y)
+        if abs(fx) >= abs(fz):
+            return (1 if fx > 0 else -1, 0)
+        return (0, 1 if fz > 0 else -1)
+
+    def _tun_front3(self, observation):
+        """当前朝向下：前方「头格」「脚格」「地板格」。
+
+        人脚在 y=py 时身体占 py 与 py+1 两层，地板是 py-1：
+          head = floor(py)+1   ← 先挖它（现在错挖成 floor(py)，等于把脚那层当地板）
+          feet = floor(py)     ← 再挖它
+          floor = floor(py)-1  ← 留着当路，核验它必须还在
+        """
+        px, py, pz = observation["position"]
+        dx, dz = self.tun_hdir
+        fx = int(math.floor(px)) + dx
+        fz = int(math.floor(pz)) + dz
+        fy = int(math.floor(py))
+        return (fx, fy + 1, fz), (fx, fy, fz), (fx, fy - 1, fz)
+
+    def _tun_face(self, observation, yaw_target, pitch_target=0.0):
+        """把朝向摆到指定 yaw/pitch；已到位返回 None。"""
+        cur = observation["orientation"]
+        dyaw = (yaw_target - cur["yaw"] + 540) % 360 - 180
+        yb = 0 if abs(dyaw) <= 7 else max(-12, min(12, int(round(dyaw / 15))))
+        pb = max(0, min(24, 12 + int(round((pitch_target - cur["pitch"]) / 15))))
+        if yb == 0 and pb == 12:
+            return None
+        return self.aim(yb, pb)
+
+    def _tun_center_move(self, observation, cx, cz):
+        """朝目标列中心挪；已居中返回 None。cx/cz 是目标列中心坐标。"""
+        px, _, pz = observation["position"]
+        for axis, target, cur in ((0, cx, px), (1, cz, pz)):
+            if target is None:
+                continue
+            gap = cur - target
+            if abs(gap) > 0.12:
+                return self.pair_strafe(observation, axis, gap)
+        return None
+
+    def tunnel_v2(self, observation):
+        hit = observation.get("crosshair_hit") or {}
+        name, dist = hit.get("block_name"), hit.get("block_distance")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        if cur[0] is not None:
+            cur = (int(cur[0]), int(cur[1]), int(cur[2]))
+        px, py, pz = observation["position"]
+
+        # ---- 初始化 ----
+        if self.tun_v2_stage is None:
+            # 刚进矿道：PAIR 已经把人放在两格交界上了，不需要先扫描、也不需要重新对齐，
+            # 直接把面前这两格挖开（第一格才用 aim_at 定位）。扫描从"走进去之后"开始。
+            self.tun_v2_stage = "AIM_U"
+            self.tun_hdir = self._tun_heading_of(observation["orientation"]["yaw"])
+            self.tun_path = []
+            self.tun_scan_i = 0
+            self.tun_seen = []
+            self.tun_branch_i = 0
+            self.tun_retreat_round = 0
+            self.tun_steps = 0
+            self.tun_mine = 0
+            self.tun_ore = None
+            self.tun_base_yaw = observation["orientation"]["yaw"]
+            self.tun_block, self.tun_lower = None, None
+            self.tun_center_try, self.tun_clear_n = 0, 0
+            self.tun_clear, self.tun_entry = None, None
+            self.tun_first_block = True
+            print(f"[TUN2] step={self.step} 开始 y={py:.2f} 方向={self.tun_hdir} "
+                  f"手持={self.equipped_name(observation)}", flush=True)
+
+        self.tun_steps += 1
+        if self.tun_steps > TUN_MAX_STEPS:
+            print(f"[TUN2] step={self.step} 步数上限 {TUN_MAX_STEPS} → 停手", flush=True)
+            self.tun_v2_stage = None
+            self.mark_dig_failed()
+            return list(NOOP)
+        act = self.ensure_pickaxe(observation)
+        if act is not None:
+            return act
+
+        # ---- 0 · 回平视 ----
+        if self.tun_v2_stage == "LEVEL":
+            act = self._tun_face(observation, observation["orientation"]["yaw"], 0.0)
+            if act is not None:
+                return act
+            self.tun_seen, self.tun_scan_i = [], 0
+            self.tun_v2_stage = "SCAN"
+            return list(NOOP)
+
+        # ---- 1 · 8 向读数（转视角 = 核验该相对位置的方块是不是铁矿）----
+        if self.tun_v2_stage == "SCAN":
+            if self.tun_scan_i >= len(self.TUN_SCAN_SEQ):
+                ore = [c for n, c in self.tun_seen if n == "iron_ore" and c[0] is not None]
+                if ore:
+                    self.tun_ore, self.tun_mine = ore[0], 0
+                    print(f"[TUN2] step={self.step} 扫描发现铁矿 {self.tun_ore} → 挖",
+                          flush=True)
+                    self.tun_v2_stage = "ORE_AIM"
+                    return list(NOOP)
+                self.tun_v2_stage = "AIM_U"
+                return list(NOOP)
+            yaw_off, pitch_abs = self.TUN_SCAN_SEQ[self.tun_scan_i]
+            target = (self.tun_base_yaw + yaw_off * 15.0) % 360.0
+            act = self._tun_face(observation, target, float(pitch_abs))
+            if act is not None:
+                return act
+            self.tun_seen.append((name, cur))     # 朝向已到位，记录这一处的读数
+            self.tun_scan_i += 1
+            return list(NOOP)
+
+        # ---- 挖矿石 ----
+        if self.tun_v2_stage == "ORE_AIM":
+            yb, pb = EnvPerception.aim_at(observation, *self.tun_ore)
+            if (yb != 0 or pb != 12) and self.tun_mine < 10:
+                self.tun_mine += 1
+                return self.aim(yb, pb)
+            if cur == self.tun_ore:
+                self.tun_mine = 0
+                self.tun_v2_stage = "ORE_MINE"
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[TUN2] step={self.step} 铁矿 {self.tun_ore} 对不准 → 跳过", flush=True)
+            self.tun_v2_stage = "AIM_U"
+            return list(NOOP)
+
+        if self.tun_v2_stage == "ORE_MINE":
+            if cur == self.tun_ore and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[TUN2] step={self.step} 铁矿已破（{self.tun_mine} 步）→ 继续扫",
+                  flush=True)
+            self.tun_scan_i = 0
+            self.tun_seen = []
+            self.tun_v2_stage = "SCAN"
+            return list(NOOP)
+
+        # ---- 2 · 先平视打掉「头格」，再打「脚格」----
+        # 只有刚进矿道那一格需要用 aim_at 把准心找到位置；之后一律平视，
+        # 准心正前方就是头格（[我] 2026-11-12 明确）。
+        if self.tun_v2_stage == "AIM_U":
+            u, l, c = self._tun_front3(observation)
+            if self.tun_first_block:
+                act = self._tun_face_aim(observation, u)
+                if act is not None:
+                    return act
+            else:
+                act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+                if act is not None:
+                    return act
+            self.tun_first_block = False
+            if cur == u:
+                self.tun_mine = 0
+                self.tun_v2_stage = "MINE_U"
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if cur == l:                       # 头格已经是空的
+                self.tun_v2_stage = "AIM_L"
+                return list(NOOP)
+            print(f"[TUN2] step={self.step} 头格 {u} 没对上（准心={name}{cur}）"
+                  f"→ 按准心实际命中处理", flush=True)
+            self.tun_v2_stage = "AIM_L"
+            return list(NOOP)
+
+        if self.tun_v2_stage == "MINE_U":
+            u, l, c = self._tun_front3(observation)
+            if cur == u and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            self.tun_v2_stage = "AIM_L"
+            return list(NOOP)
+
+        if self.tun_v2_stage == "AIM_L":
+            u, l, c = self._tun_front3(observation)
+            self.tun_lower = l
+            # 低头一定角度对准「脚格」（就是被我挖掉的头格的正下方那一格）
+            act = self._tun_face_aim(observation, l)
+            if act is not None:
+                return act
+            if cur == l:
+                self.tun_mine = 0
+                self.tun_v2_stage = "MINE_L"
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            self.tun_v2_stage = "FLOOR"
+            return list(NOOP)
+
+        if self.tun_v2_stage == "MINE_L":
+            if cur == self.tun_lower and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            self.tun_v2_stage = "FLOOR"
+            return list(NOOP)
+
+        # ---- 3 · 按坐标核验地板：命中的必须就是「下格的正下方」----
+        if self.tun_v2_stage == "FLOOR":
+            u, l, c = self._tun_front3(observation)
+            act = self._tun_face_aim(observation, c)
+            if act is not None:
+                return act
+            if cur == c and name not in (None, "lava", "water") and name not in NO_HIT:
+                print(f"[TUN2] step={self.step} 地板核对通过 {name}{c} → 走进去", flush=True)
+                self.tun_target = (u[0], u[2])      # 固定目标格！否则它会随人前进而移动
+                self.tun_v2_stage = "CENTER"
+                return list(NOOP)
+            print(f"[TUN2] step={self.step} 地板核对失败（准心={name}{cur} 期望={c}）"
+                  f"→ 分支循环（第 {self.tun_branch_i + 1} 步）", flush=True)
+            self.tun_v2_stage = "BRANCH"
+            return list(NOOP)
+
+        # ---- 4 · 居中（两轴）----
+        if self.tun_v2_stage == "CENTER":
+            tgt = self.tun_target or (int(math.floor(px)), int(math.floor(pz)))
+            move = self._tun_center_move(observation, tgt[0] + 0.5, tgt[1] + 0.5)
+            if move is not None and self.tun_center_try < 12:
+                self.tun_center_try += 1
+                return move
+            self.tun_center_try = 0
+            self.tun_entry = (px, pz)
+            self.tun_v2_stage = "ADVANCE"
+            return list(NOOP)
+
+        # ---- 5 · 平视走进去（按坐标判断到位）----
+        if self.tun_v2_stage == "ADVANCE":
+            act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+            if act is not None:
+                return act
+            u, l, c = self._tun_front3(observation)
+            tgt = self.tun_target or (u[0], u[2])
+            if (int(math.floor(px)), int(math.floor(pz))) != tgt:
+                return list(FORWARD)
+            # 到位 → 记账、进入下一格
+            self.tun_path.append((int(math.floor(px)), int(math.floor(pz))))
+            self.tun_clear_n = 0
+            self.tun_block = None
+            self.tun_branch_i = 0
+            self.tun_target = None
+            print(f"[TUN2] step={self.step} 进入 ({(int(math.floor(px)))},"
+                  f"{(int(math.floor(pz)))}) 第 {len(self.tun_path)} 格", flush=True)
+            self.tun_v2_stage = "LEVEL"
+            return list(NOOP)
+
+        # ---- 6 · 分支循环：先回平视，再按 (+90 右, −180 左, −90 再来路) 依次试 ----
+        if self.tun_v2_stage == "BRANCH":
+            act = self._tun_face(observation, observation["orientation"]["yaw"], 0.0)
+            if act is not None:
+                return act
+            if self.tun_branch_i >= len(self.TUN_BRANCH):
+                self.tun_retreat_round += 1
+                if self.tun_retreat_round > TUN_RETREAT_MAX:
+                    print(f"[TUN2] step={self.step} 回退 {TUN_RETREAT_MAX} 轮仍无出口 → 停手",
+                          flush=True)
+                    self.tun_v2_stage = None
+                    self.mark_dig_failed()
+                    return list(NOOP)
+                self.tun_branch_i = 3          # 从回退点重新试「右90 / 左180」
+                self.tun_v2_stage = "RETREAT"
+                return list(NOOP)
+            bins = self.TUN_BRANCH[self.tun_branch_i]
+            self.tun_hdir = self._tun_rot(self.tun_hdir, bins)
+            self.tun_block = None
+            if self.tun_branch_i in (2, 5):     # 这两步转成「朝来路」→ 进回退循环
+                self.tun_branch_i += 1
+                print(f"[TUN2] step={self.step} 分支：转 {bins * 15:+d}° → 朝来路，准备回退",
+                      flush=True)
+                self.tun_v2_stage = "RETREAT"
+                return self.turn(bins)
+            self.tun_branch_i += 1
+            print(f"[TUN2] step={self.step} 分支：转 {bins * 15:+d}° 后重新挖验", flush=True)
+            self.tun_v2_stage = "AIM_U"
+            return self.turn(bins)
+
+        # ---- 7 · 回退循环：平视 + 沿来路退 3 格（不足则退到底）+ 居中 ----
+        if self.tun_v2_stage == "RETREAT":
+            act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+            if act is not None:
+                return act
+            k = min(TUN_RETREAT_CELLS, len(self.tun_path))
+            if k <= 0:
+                print(f"[TUN2] step={self.step} 没有可退的路 → 停手", flush=True)
+                self.tun_v2_stage = None
+                self.mark_dig_failed()
+                return list(NOOP)
+            tgt = self.tun_path[-k]
+            tx, tz = tgt[0] + 0.5, tgt[1] + 0.5
+            move = self._tun_center_move(observation, tx, tz)
+            if move is not None and (int(math.floor(px)), int(math.floor(pz))) == tgt:
+                return move                    # 站到那一格了，再微调居中
+            if (int(math.floor(px)), int(math.floor(pz))) != tgt:
+                return list(FORWARD)
+            self.tun_path = self.tun_path[:-k]
+            self.tun_retreat_round += 1
+            if self.tun_retreat_round > TUN_RETREAT_MAX:
+                print(f"[TUN2] step={self.step} 回退 {TUN_RETREAT_MAX} 轮仍挖不通 → 停手",
+                      flush=True)
+                self.tun_v2_stage = None
+                self.mark_dig_failed()
+                return list(NOOP)
+            print(f"[TUN2] step={self.step} 回退 {k} 格到 {tgt}"
+                  f"（第 {self.tun_retreat_round}/{TUN_RETREAT_MAX} 轮）", flush=True)
+            self.tun_branch_i = 3
+            self.tun_v2_stage = "BRANCH"
+            return list(NOOP)
+
+    @staticmethod
+    def _tun_rot(heading, bins):
+        """把朝向按 ±90/180 度转（bins 是 15° 档位）。"""
+        dx, dz = heading
+        yaw = math.degrees(math.atan2(-dx, dz)) % 360
+        yaw = (yaw + bins * 15.0) % 360
+        rad = math.radians(yaw)
+        fx, fz = -math.sin(rad), math.cos(rad)
+        if abs(fx) >= abs(fz):
+            return (1 if fx > 0 else -1, 0)
+        return (0, 1 if fz > 0 else -1)
+
+    def _tun_face_aim(self, observation, blk):
+        """对准指定方块；已对准返回 None。"""
+        yb, pb = EnvPerception.aim_at(observation, *blk)
+        if yb == 0 and pb == 12:
+            return None
+        return self.aim(yb, pb)
+
+    def tunnel(self, observation):
+        """平视 → 挖前方上格 A → 挖 A 下方 B → 验 B 下方 C 是否实心 →
+        走进去 → 用**实际位移**定前进轴 → A_next = A + 方向 → 循环。
+        流程按 [我] 2026-11-12 定的版本（含「验地板，悬空就换掘进方向」）。
+        """
+        hit = observation.get("crosshair_hit") or {}
+        name, dist = hit.get("block_name"), hit.get("block_distance")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        if cur[0] is not None:
+            cur = (int(cur[0]), int(cur[1]), int(cur[2]))
+        px, py, pz = observation["position"]
+
+        if self.tun_stage is None:
+            self.tun_stage = "LEVEL"
+            self.tun_block, self.tun_axis, self.tun_sign = None, None, 0
+            self.tun_mine, self.tun_done_blocks, self.tun_no_ore = 0, 0, 0
+            self.tun_steps, self.tun_entry = 0, None
+            print(f"[TUN] step={self.step} 开始水平掘进 y={py:.2f} "
+                  f"pos=({px:.2f},{pz:.2f}) 手持={self.equipped_name(observation)}", flush=True)
+
+        self.tun_steps += 1
+        if self.tun_steps > TUN_MAX_STEPS:
+            print(f"[TUN] step={self.step} 矿道步数上限 {TUN_MAX_STEPS} → 停手", flush=True)
+            self.tun_stage = None
+            self.mark_dig_failed()
+            return list(NOOP)
+
+        act_equip = self.ensure_pickaxe(observation)
+        if act_equip is not None:
+            return act_equip
+
+        # ---- 0 · 平视 + 定矿道列（按坐标，不靠准心猜）----
+        # 顺序按 [我] 2026-11-12 指出的正确做法：
+        #   ① 先定「要占的那一列」（身体中心所在的列）
+        #   ② 再把这一列的头高/脚高两格挖开
+        #   ③ 然后横移进这一列（此时已是空气，不会被挡）
+        #   ④ 摆正朝向，按坐标一格一格前进
+        if self.tun_stage == "LEVEL":
+            pb = self.pitch_action(observation, 0)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            yaw = math.radians(observation["orientation"]["yaw"])
+            if abs(-math.sin(yaw)) > abs(math.cos(yaw)):
+                travel = 0
+                tdir = 1 if -math.sin(yaw) > 0 else -1
+            else:
+                travel = 1
+                tdir = 1 if math.cos(yaw) > 0 else -1
+            perp = 1 - travel
+            pcoord = px if perp == 0 else pz
+            tcoord = px if travel == 0 else pz
+            self.tun_axis, self.tun_sign = travel, tdir
+            self.tun_perp_col = int(math.floor(pcoord))      # 身体中心所在的那一列
+            self.tun_cx = self.tun_perp_col + 0.5            # 该列的轴心坐标
+            a = [0, 0, 0]
+            a[perp] = self.tun_perp_col
+            a[travel] = int(math.floor(tcoord)) + tdir
+            a[1] = int(math.floor(py))                       # 头高那格
+            self.tun_block, self.tun_mine = tuple(a), 0
+            print(f"[TUN] step={self.step} 矿道列 {'x' if perp == 0 else 'z'}="
+                  f"{self.tun_perp_col}（身体中心列）前进轴="
+                  f"{'x' if travel == 0 else 'z'} 方向{tdir:+d} 首格={self.tun_block}",
+                  flush=True)
+            self.tun_stage = "AIM_A"
+            return list(NOOP)
+
+        # ---- 1 · 选定上格 A 并对准 ----
+        if self.tun_stage == "AIM_A":
+            if self.tun_block is None:                 # 第一格：准心实拍
+                if name is None or name in NO_HIT or cur[0] is None:
+                    return list(FORWARD)               # 前方空着 → 挪半步再读
+                self.tun_block, self.tun_mine = cur, 0
+                print(f"[TUN] step={self.step} 上格 A={self.tun_block}（准心实拍）", flush=True)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            yb, pb = EnvPerception.aim_at(observation, *self.tun_block)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur[0] is None or name in NO_HIT:        # A 已经没了
+                self.tun_stage = "AIM_B"
+                return list(NOOP)
+            if cur != self.tun_block:                   # 挡路的别的方块 → 先挖掉
+                print(f"[TUN] step={self.step} 挡路块 {name}{cur} → 先挖", flush=True)
+                self.tun_block, self.tun_mine = cur, 0
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            self.tun_mine = 0
+            self.tun_stage = "MINE_A"
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+
+        if self.tun_stage == "MINE_A":
+            if cur == self.tun_block and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if self.tun_mine >= TUN_MINE_MAX:
+                print(f"[TUN] step={self.step} 上格打了 {self.tun_mine} 步没破 → 停手", flush=True)
+                self.tun_stage = None
+                self.mark_dig_failed()
+                return list(NOOP)
+            self.tun_stage = "AIM_B"
+            return list(NOOP)
+
+        # ---- 2 · 挖 A 正下方那格 B ----
+        if self.tun_stage == "AIM_B":
+            self.tun_lower = (self.tun_block[0], self.tun_block[1] - 1, self.tun_block[2])
+            yb, pb = EnvPerception.aim_at(observation, *self.tun_lower)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur[0] is None or name in NO_HIT:
+                self.tun_stage = "FLOOR"
+                return list(NOOP)
+            if cur != self.tun_lower:
+                self.tun_lower = cur
+            self.tun_mine = 0
+            self.tun_stage = "MINE_B"
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+
+        if self.tun_stage == "MINE_B":
+            if cur == self.tun_lower and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if self.tun_mine >= TUN_MINE_MAX:
+                print(f"[TUN] step={self.step} 下格打了 {self.tun_mine} 步没破 → 停手", flush=True)
+                self.tun_stage = None
+                self.mark_dig_failed()
+                return list(NOOP)
+            self.tun_stage = "CENTER"
+            return list(NOOP)
+
+        # ---- 3 · 验地板：必须「命中的就是下格正下方那一格」，否则视为有空洞 ----
+        # 不是判「方块名像不像实心」，而是核对坐标：准心命中的 traced_block 必须 == C。
+        # 命中别的格子或什么都没命中 → 前方脚下可能是空的 → 换方向，绝不走进去。
+        if self.tun_stage == "FLOOR":
+            c = (self.tun_lower[0], self.tun_lower[1] - 1, self.tun_lower[2])
+            yb, pb = EnvPerception.aim_at(observation, *c)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur != c or name is None or name in NO_HIT or name in ("lava", "water"):
+                print(f"[TUN] step={self.step} 地板核对失败：准心={name}{cur} 期望={c}"
+                      f" → 前方有空洞/液体，换掘进方向", flush=True)
+                self.tun_stage = "TURN"
+                return list(NOOP)
+            print(f"[TUN] step={self.step} 地板核对通过 {name}{c} 实心 → 平视走进去", flush=True)
+            self.tun_entry = (px, pz)
+            # 进去前顺手扫两侧壁（只转头读，固定 5 步）
+            self.tun_scan_i, self.tun_scan_seen = 0, []
+            self.tun_stage = "SCAN"
+            return list(NOOP)
+
+        # ---- 3.5 · 扫一眼侧壁：只转头读，不做精确对准 ----
+        # 侧壁在正侧方 1 格处，用 aim_at 精瞄会被 15° 量化卡住（不收敛）；
+        # 改成「右转 90° 读 → 反向 180° 读 → 转回」，固定 5 步，确定性。
+        if self.tun_stage == "SCAN":
+            if self.tun_scan_i == 0:
+                self.tun_scan_i = 1
+                return self.turn(6)                      # 右转 90°
+            if self.tun_scan_i == 1:
+                self.tun_scan_seen.append((name, cur))
+                self.tun_scan_i = 2
+                return self.turn(-12)                    # 反向 180°
+            if self.tun_scan_i == 2:
+                self.tun_scan_seen.append((name, cur))
+                self.tun_scan_i = 3
+                return self.turn(6)                      # 转回前方
+            if self.tun_scan_i == 3:
+                ore = [c for n, c in self.tun_scan_seen if n == "iron_ore" and c[0] is not None]
+                if ore:
+                    self.tun_ore, self.tun_mine = ore[0], 0
+                    print(f"[TUN] step={self.step} 侧壁发现铁矿 {self.tun_ore} → 挖它", flush=True)
+                    self.tun_stage = "ORE_AIM"
+                    return list(NOOP)
+                self.tun_scan_i = 0
+                self.tun_scan_seen = []
+                self.tun_stage = "ADVANCE"
+                return list(NOOP)
+
+        # 对准侧壁上的铁矿（只在这里允许收敛，最多 8 步）
+        if self.tun_stage == "ORE_AIM":
+            self.tun_ore_try += 1
+            yb, pb = EnvPerception.aim_at(observation, *self.tun_ore)
+            if (yb != 0 or pb != 12) and self.tun_ore_try <= 8:
+                return self.aim(yb, pb)
+            if cur == self.tun_ore:
+                self.tun_mine = 0
+                self.tun_stage = "MINE_ORE"
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[TUN] step={self.step} 侧壁铁矿对不准（准心={name}{cur}）→ 放弃这一块",
+                  flush=True)
+            self.tun_ore_try, self.tun_scan_i, self.tun_scan_seen = 0, 0, []
+            self.tun_stage = "ADVANCE"
+            return list(NOOP)
+
+        if self.tun_stage == "MINE_ORE":
+            if cur == self.tun_ore and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[TUN] step={self.step} 铁矿 {self.tun_ore} 已破（{self.tun_mine} 步）→ 继续扫",
+                  flush=True)
+            self.tun_stage = "SCAN"
+            return list(NOOP)
+
+        # ---- 4 · 平视走进去（先把自己居中到矿道这一列，否则会卡在侧壁）----
+        if self.tun_stage == "ADVANCE":
+            pb = self.pitch_action(observation, 0)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            # 1 格宽矿道：身体（0.6 宽）必须整块落在这列里，
+            # 也就是离最近方块边界 ≥ 0.30；否则走一步就撞侧壁（实测卡 5000+ 步）
+        # ---- 3.8 · 横移进入矿道列（这一列的头脚两格刚被挖开，此时才挪得动）----
+        if self.tun_stage == "CENTER":
+            pb = self.pitch_action(observation, 0)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            perp = 1 - self.tun_axis
+            pcoord = px if perp == 0 else pz
+            gap = pcoord - self.tun_cx
+            if abs(gap) > 0.12 and self.tun_center_try < 12:
+                self.tun_center_try += 1
+                if self.tun_center_try == 1:
+                    print(f"[TUN] step={self.step} 横移进矿道列"
+                          f"（{'x' if perp == 0 else 'z'} 偏 {gap:+.2f} → 目标 {self.tun_cx:.1f}）",
+                          flush=True)
+                return self.pair_strafe(observation, perp, gap)
+            self.tun_center_try = 0
+            self.tun_stage = "FLOOR"        # 站进这一列之后再验地板
+            return list(NOOP)
+
+        # ---- 4 · 平视走进去（按坐标判断是否到位）----
+        if self.tun_stage == "ADVANCE":
+            # 走过去之前：如果准心 1.2 米内就有实体挡着（矿道内无法横移绕行），先挖掉它
+            if (name is not None and name not in NO_HIT and (dist or 99) <= 1.2
+                    and self.tun_clear_n < 4):
+                self.tun_clear, self.tun_clear_n = cur, self.tun_clear_n + 1
+                print(f"[TUN] step={self.step} 前方被 {name}@{dist:.2f}{cur} 挡住 → 先挖",
+                      flush=True)
+                self.tun_stage = "CLEAR_TUN"
+                self.tun_mine = 0
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if (int(math.floor(px)), int(math.floor(pz))) != (self.tun_block[0], self.tun_block[2]):
+                return list(FORWARD)
+            if self.tun_axis is None:
+                dx, dz = px - self.tun_entry[0], pz - self.tun_entry[1]
+                if abs(dx) < 0.05 and abs(dz) < 0.05:
+                    print(f"[TUN] step={self.step} 走进去却没有实际位移 → 停手", flush=True)
+                    self.tun_stage = None
+                    self.mark_dig_failed()
+                    return list(NOOP)
+                if abs(dx) > abs(dz):
+                    self.tun_axis, self.tun_sign = 0, (1 if dx > 0 else -1)
+                else:
+                    self.tun_axis, self.tun_sign = 1, (1 if dz > 0 else -1)
+                print(f"[TUN] step={self.step} 前进轴="
+                      f"{'x' if self.tun_axis == 0 else 'z'} 方向{self.tun_sign:+d}"
+                      f"（实测 dx={dx:+.2f} dz={dz:+.2f}）", flush=True)
+            nxt = list(self.tun_block)
+            nxt[0 if self.tun_axis == 0 else 2] += self.tun_sign
+            self.tun_block, self.tun_mine = tuple(nxt), 0
+            self.tun_done_blocks += 1
+            self.tun_clear_n = 0        # 新一格，挡路块计数重置
+            self.tun_no_ore += 1
+            if self.tun_no_ore > TUN_NO_ORE_MAX:
+                print(f"[TUN] step={self.step} 连续 {self.tun_no_ore} 格没矿 → 换方向", flush=True)
+                self.tun_stage = "TURN"
+                return list(NOOP)
+            self.tun_stage = "AIM_A"
+            return list(NOOP)
+
+        # ---- 4.5 · 清掉挡在矿道里的实体（1 格宽坑道不能横移绕行）----
+        if self.tun_stage == "CLEAR_TUN":
+            if cur == self.tun_clear and self.tun_mine < TUN_MINE_MAX:
+                self.tun_mine += 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[TUN] step={self.step} 挡路块 {self.tun_clear} 已清（{self.tun_mine} 步）→ 继续走",
+                  flush=True)
+            self.tun_clear, self.tun_mine = None, 0
+            self.tun_stage = "ADVANCE"
+            return list(NOOP)
+
+        # ---- 5 · 换掘进方向 ----
+        if self.tun_stage == "TURN":
+            if self.tun_axis is not None:
+                self.tun_dead.add((self.tun_axis, self.tun_sign))
+            self.tun_turns += 1
+            if self.tun_turns > 4:
+                print(f"[TUN] step={self.step} 换向 {self.tun_turns - 1} 次仍无路 → 停手", flush=True)
+                self.tun_stage = None
+                self.mark_dig_failed()
+                return list(NOOP)
+            print(f"[TUN] step={self.step} 换掘进方向（第 {self.tun_turns} 次，右转 90°）",
+                  flush=True)
+            self.tun_axis, self.tun_sign = None, 0
+            self.tun_block, self.tun_no_ore, self.tun_entry = None, 0, None
+            self.tun_stage = "LEVEL"
+            return self.turn(6)
+
+        print(f"[TUN] step={self.step} 未知子状态 {self.tun_stage} → 重开", flush=True)
+        self.tun_stage = None
+        return list(NOOP)
+
+    def tunnel_scan_targets(self, blk):
+        """顺手要看的几格：左右壁（头高、脚高各一格）+ 地板。
+
+        只花「转头 + 读数」的步数，不挖 —— 同样步数能检查 5 格而不是 2 格。
+        """
+        side = 1 - (self.tun_axis if self.tun_axis is not None else 0)
+        targets = []
+        for d in (1, -1):
+            for dy in (0, -1):
+                t = list(blk)
+                t[side] += d
+                t[1] += dy
+                targets.append(tuple(t))
+        targets.append((blk[0], blk[1] - 2, blk[2]))     # 地板（下格的正下方）
+        return targets
+
+    def iron_wait(self, observation):
+        """已降到目标深度 y=PAIR_TARGET_Y。水平矿道（模块⑥）还没实现，
+        这里只做占位并定期打日志 —— 绝不静默空转。"""
+        self.iron_wait_n += 1
+        if self.iron_wait_n % 50 == 1:
+            py = observation["position"][1]
+            ch = observation.get("crosshair_hit") or {}
+            print(f"[IRON] step={self.step} 已在目标深度 y={py:.2f}"
+                  f"（准心={ch.get('block_name')}）；水平矿道模块⑥未实现，原地等待",
+                  flush=True)
+        return list(NOOP)
+
+    def mark_dig_failed(self):
+        """挖矿停手：记步号并计数。隔 DIG_RETRY_STEPS 步会允许重试，
+        不再像以前那样一局永久放弃（否则剩下的步数全在空转）。"""
+        self.dig_failed = True
+        self.dig_fail_at = self.step
+        self.dig_retries += 1
+        self.phase = "S0"
+        print(f"[DIG] step={self.step} 挖矿停手（第 {self.dig_retries} 次），"
+              f"{DIG_RETRY_STEPS} 步后允许重试（上限 {DIG_MAX_RETRIES} 次）", flush=True)
+
     def auto_phase(self, observation):
         """v3.3 迷你规划层：按背包决定该合成、该下挖、还是该回去找目标。
 
@@ -1461,7 +2272,10 @@ class Agent:
         挖矿主路径 = PAIR（两格交界下挖法）；dig_vertical / dig_alt 存档保留，不删。
         """
         inv = self.inv_counts(observation)
-        wood_pick = inv.get("wooden_pickaxe", 0) >= 1
+        # 「有没有合格镐子」：石镐/铁镐同样能干木镐的活，别因为没木镐就去重做一把
+        wood_pick = (inv.get("wooden_pickaxe", 0) >= 1
+                     or inv.get("stone_pickaxe", 0) >= 1
+                     or inv.get("iron_pickaxe", 0) >= 1)
         logs = self.log_count(observation)
 
         # 木镐之前：攒够原木就去合成
@@ -1479,9 +2293,19 @@ class Agent:
             return "CRAFT"
 
         # 木镐之后：圆石不够就去挖，够了就去合成石镐 / 熔炉
+        # 挖矿停手不再是永久放弃：隔 DIG_RETRY_STEPS 步、且未超重试上限时，允许再挖
+        can_dig = (not self.dig_failed) or (
+            self.dig_fail_at is not None
+            and self.step - self.dig_fail_at >= DIG_RETRY_STEPS
+            and self.dig_retries < DIG_MAX_RETRIES)
         need = self.cobble_need(observation)
         cob = inv.get("cobblestone", 0)
-        if need > 0 and cob < need and not self.dig_failed:
+        if need > 0 and cob < need and can_dig:
+            if self.dig_failed:
+                self.dig_failed = False        # 到达重试窗口 → 重新允许挖
+                self.dig_probe = 0             # 让 dig_pair 从 ALIGN 重新开局，不继承上次的残状态
+                print(f"[DIG] step={self.step} 重试挖矿（第 {self.dig_retries + 1} 轮）",
+                      flush=True)
             return "PAIR"
         # 圆石够了但石镐/熔炉还没出来：3x3 合成必须先有工作台（木镐同理）。
         if self.table_needed(observation):
@@ -1496,6 +2320,21 @@ class Agent:
             if self.tbl_stage is None:
                 self.tbl_stage = "BREAK"
             return "TABLE"
+
+        # 铁器档（2026-11-12 新增 ⑤⑥）：
+        #   已到目标深度 → 开水平矿道挖铁；还没到深度 → 继续用 PAIR 往下挖
+        if inv.get("iron_ore", 0) < IRON_NEED and self.iron_done:
+            return "TUNNEL"
+        if (inv.get("stone_pickaxe", 0) >= 1
+                and inv.get("iron_ore", 0) < IRON_NEED
+                and self.cobble_need(observation) == 0
+                and not self.iron_done
+                and can_dig):
+            if self.dig_failed:
+                self.dig_failed = False
+                self.dig_probe = 0
+            return "PAIR"
+
         return "CRAFT"
 
     def table_needed(self, observation):
@@ -1506,7 +2345,13 @@ class Agent:
         """
         inv = self.inv_counts(observation)
         cob = inv.get("cobblestone", 0)
-        return ((inv.get("wooden_pickaxe", 0) < 1)
+        # 「有没有镐」要认所有镐：石镐/铁镐同样能干活。
+        # 原来只认木镐 → 预设石镐的场景里这个判据永远为真 →
+        # auto_phase 一直返回 CRAFT，铁器分支永远走不到（实测浪费 1370 步）。
+        has_pick = (inv.get("wooden_pickaxe", 0) >= 1
+                    or inv.get("stone_pickaxe", 0) >= 1
+                    or inv.get("iron_pickaxe", 0) >= 1)
+        return ((not has_pick)
                 or (inv.get("stone_pickaxe", 0) < 1 and cob >= STONE_NEED)
                 or (inv.get("furnace", 0) < 1 and cob >= FURNACE_NEED))
 
@@ -1527,7 +2372,11 @@ class Agent:
         planks = inv.get("planks", 0)
         sticks = inv.get("stick", 0)
         cob = inv.get("cobblestone", 0)
-        wood_pick = inv.get("wooden_pickaxe", 0) >= 1
+        # 石镐/铁镐也能干木镐的活 —— 预设了石镐时不要再去重做一把木镐
+        # （2026-11-12：这里原来只认木镐，导致预设石镐的铁器场景回头合木镐、缺料后回砍树）
+        wood_pick = (inv.get("wooden_pickaxe", 0) >= 1
+                     or inv.get("stone_pickaxe", 0) >= 1
+                     or inv.get("iron_pickaxe", 0) >= 1)
         stone_pick = inv.get("stone_pickaxe", 0) >= 1
         furnace = inv.get("furnace", 0) >= 1
 
@@ -1602,13 +2451,42 @@ class Agent:
         craftable = set(observation.get("craftable") or [])
         plan = self.next_craft(observation)
         if plan is None:
-            # 什么都做不了：还有原木就再等等（合成可能刚生效），没了就回去砍树
-            if self.log_count(observation) > 0:
+            # 什么都做不了：可能是合成刚生效还没反映到背包 —— 只等很短几次，绝不无限等。
+            # （老版本在这里「还有原木就一直等」，实战里静默空转了 1758 步）
+            if self.log_count(observation) > 0 and self.craft_none < 2:
+                self.craft_none += 1
                 self.craft_wait = 3
+                print(f"[CRAFT] step={self.step} 配方暂时推不出来（背包还有原木）"
+                      f"→ 再等 3 步重试（{self.craft_none}/2）", flush=True)
+                return list(NOOP)
+            self.craft_none = 0
+            inv_now = self.inv_counts(observation)
+            need_cob = self.cobble_need(observation)
+            if inv_now.get("wooden_pickaxe", 0) >= 1 and need_cob > 0:
+                # 有木镐、缺的是圆石 → 该去挖，不该回砍树
+                # （seed 44 实测：圆石 0/11 却在「砍树 ↔ 合成」之间来回，3500 步一步没挖）
+                self.dig_failed, self.dig_fail_at = False, None
+                self.dig_steps, self.dig_probe = 0, 0
+                self.phase = "PAIR"
+                print(f"[NAV] step={self.step} 缺的是圆石"
+                      f"（{inv_now.get('cobblestone', 0)}/{need_cob}）→ 直接去挖，不回砍树",
+                      flush=True)
+                return list(NOOP)
+            # 铁器期：石镐和熔炉都有了、缺的是铁矿石 → 去挖，别回砍树
+            if (inv_now.get("stone_pickaxe", 0) >= 1
+                    and inv_now.get("iron_ore", 0) < IRON_NEED
+                    and not self.iron_done):
+                self.dig_failed, self.dig_fail_at = False, None
+                self.dig_steps, self.dig_probe = 0, 0
+                self.phase = "PAIR"
+                print(f"[NAV] step={self.step} 缺的是铁矿石（已到 y "
+                      f"{observation['position'][1]:.1f}，目标 {PAIR_TARGET_Y}）→ 继续往下挖",
+                      flush=True)
                 return list(NOOP)
             self.phase = "S0"
             self.tree_wp, self.walk = None, 0
-            print(f"[NAV] step={self.step} 合成缺素材 → 回 S0 继续砍树", flush=True)
+            print(f"[NAV] step={self.step} 合成缺素材（圆石 {inv_now.get('cobblestone', 0)}"
+                  f"/{need_cob}）→ 回 S0 继续砍树", flush=True)
             return list(NOOP)
 
         kind, name = plan
@@ -1753,7 +2631,7 @@ class Agent:
         if self.dig_steps > DIG_MAX:
             print(f"[DIG] step={self.step} DIG {DIG_MAX} 步未达成 y={y:.2f} 圆石={cob} → 停",
                   flush=True)
-            self.dig_failed, self.phase = True, "S0"
+            self.mark_dig_failed()
             return list(NOOP)
 
         # ===== 任务层：当前任务是「下矿」，动作只能是向下挖 =====
@@ -1795,11 +2673,11 @@ class Agent:
                           hit.get("traced_block_z"))
             if nm in ("lava", "water"):
                 print(f"[DIG] 守卫：正下方是 {nm} → 停", flush=True)
-                self.dig_failed, self.phase = True, "S0"
+                self.mark_dig_failed()
                 return list(NOOP)
             if nm is None or nm in NO_HIT or hx is None:
                 print(f"[DIG] 守卫：正下方无实体({nm}) → 停", flush=True)
-                self.dig_failed, self.phase = True, "S0"
+                self.mark_dig_failed()
                 return list(NOOP)
             if hx != cx or hz != cz or hy > cy:
                 print(f"[DIG] 读数不在自身列（{hx},{hy},{hz} vs 列 {cx},{cz}）→ 微调", flush=True)
@@ -1918,7 +2796,7 @@ class Agent:
         self.dig_steps += 1
         if self.dig_steps > DIG_MAX:
             print(f"[ALT] 步数上限 y={y:.2f} 圆石={cob} → 停", flush=True)
-            self.dig_failed, self.phase = True, "S0"
+            self.mark_dig_failed()
             return list(NOOP)
 
         # G. 装备：镐必须在手上
@@ -1984,7 +2862,7 @@ class Agent:
                 return [0, 0, 0, pb, 12, 0, 0, 0]
             if name in ("lava", "water") or name is None or name in NO_HIT:
                 print(f"[ALT] step={self.step} 目标下方是 {name} → 不迈步，停手", flush=True)
-                self.dig_failed, self.phase = True, "S0"
+                self.mark_dig_failed()
                 return list(NOOP)
             print(f"[ALT] step={self.step} 下方 {name}@{dist} 实心 → 迈步", flush=True)
             self.dig_stage, self.dig_march = "MOVE", 2
@@ -2099,6 +2977,23 @@ class Agent:
         want_yaw = math.degrees(math.atan2(-dx, dz)) % 360
         return c1, want_yaw
 
+    def pair_second_block(self, observation, b1):
+        """人跨两格，已知其中一格 b1 → 由跨列几何算出**另一格**的坐标。
+
+        两格必然同层、同「前向轴」格、相邻两列（交界轴 c0 与 c0±1）。
+        b1 是哪一列由准心实测决定（浮点偏哪边都行），另一列就是剩下那个。
+        """
+        side_axis, _ = self.pair_axes(observation)
+        px, _, pz = observation["position"]
+        coord = px if side_axis == 0 else pz
+        c0 = int(math.floor(coord))
+        c1 = c0 + 1 if coord > c0 + 0.5 else c0 - 1
+        col1 = int(b1[0]) if side_axis == 0 else int(b1[2])
+        col2 = c1 if col1 == c0 else c0
+        if side_axis == 0:
+            return (col2, int(b1[1]), int(math.floor(pz)))
+        return (int(math.floor(px)), int(b1[1]), col2)
+
     def dig_pair(self, observation):
         hit = observation.get("crosshair_hit") or {}
         name, dist = hit.get("block_name"), hit.get("block_distance")
@@ -2116,6 +3011,7 @@ class Agent:
             self.dig_y0 = y
             self.pair_stage = "ALIGN"
             self.pair_align = 0
+            self.pair_align_rounds = 0
             self.pair_side = 1
             self.pair_mine = 0
             self.pair_wait = 0
@@ -2125,6 +3021,9 @@ class Agent:
             self.pair_base_yaw = None
             self.pair_slot_y = None
             self.pair_target = None
+            self.pair_target2 = None
+            self.pair_block = None
+            self.pair_blockers = 0
             gx, gz = self.pair_frac(observation["position"])
             print(f"[PAIR] step={self.step} 进入两格交界下挖 y={y:.2f} 需圆石={need} "
                   f"pos=({px:.2f},{py:.2f},{pz:.2f}) 残差=({gx:+.2f},{gz:+.2f}) "
@@ -2132,25 +3031,32 @@ class Agent:
                   flush=True)
 
         # ---- 退出条件 ----
-        if need <= 0 or cob >= need:
+        # 铁器档：已经降到目标深度就收手，交给水平矿道（⑥）
+        if y <= PAIR_TARGET_Y:
+            self.iron_done = True
+            self.iron_ready = True
+            print(f"[PAIR] 到达目标深度 y={y:.2f}（目标 {PAIR_TARGET_Y}）→ 转水平矿道",
+                  flush=True)
+            self.tun_stage = None
+            self.phase = "TUNNEL"
+            return list(NOOP)
+        if need > 0 and cob >= need:
             print(f"[PAIR] 圆石 {cob}/{need} → 转合成", flush=True)
             self.phase = "CRAFT"
             return list(NOOP)
         self.dig_steps += 1
         if self.dig_steps > PAIR_MAX_STEPS:
             print(f"[PAIR] 步数上限 y={y:.2f} 圆石={cob} → 停", flush=True)
-            self.dig_failed, self.phase = True, "S0"
+            self.mark_dig_failed()
             return list(NOOP)
 
-        # ---- 装备：镐必须在手上 ----
-        if self.equipped_name(observation) not in ("wooden_pickaxe", "stone_pickaxe",
-                                                   "iron_pickaxe"):
-            slot, nm = self.pickaxe_slot(observation)
-            if slot is None:
-                self.phase = "CRAFT"
-                return list(NOOP)
-            print(f"[PAIR] step={self.step} 装备 {nm} slot={slot}", flush=True)
-            return [0, 0, 0, 12, 12, 5, 0, slot]
+        # ---- 装备：手里必须是最好的那把镐（石 > 木；合出石镐后自动换掉木镐）----
+        act_equip = self.ensure_pickaxe(observation)
+        if act_equip is not None:
+            return act_equip
+        if self.best_pickaxe(observation)[1] is None:
+            self.phase = "CRAFT"
+            return list(NOOP)
 
         # ================== ① ALIGN：站到两格交界 ==================
         # 几何：一个轴落在方块边界（0.0，AABB 跨两列），另一轴落在格中心（0.5，只占一列）。
@@ -2172,28 +3078,44 @@ class Agent:
 
             gx, gz = self.pair_frac(observation["position"])
             side_axis, front_axis = self.pair_axes(observation)
-            front_gap = (gx if front_axis == 0 else gz) - PAIR_CENTER_FRAC
             side_gap = (gx if side_axis == 0 else gz) - PAIR_TARGET_FRAC
+            front_frac = (gx if front_axis == 0 else gz)
+            # 非交界轴只要求「别压在方块边界附近」：|frac| ≥ 0.30 → AABB 只占一列。
+            # 原来死要求 frac = +0.5，可 +0.5 和 −0.5 都是格中心，
+            # 站在 −0.5 时会白走整整一格，走到半路 −0.3 又被判成没对齐（实测卡死 66 次）。
+            need_front = max(0.0, PAIR_EDGE_SAFE - abs(front_frac))
+            front_gap = -need_front if front_frac >= 0 else need_front   # 正=该轴还差多少
 
-            if abs(front_gap) <= PAIR_ALIGN_TOL and abs(side_gap) <= PAIR_ALIGN_TOL:
+            if need_front == 0.0 and abs(side_gap) <= PAIR_ALIGN_TOL:
                 print(f"[PAIR] step={self.step} 已站交界 横向{'x' if side_axis == 0 else 'z'}"
-                      f"残差={side_gap:+.2f} 前向残差={front_gap:+.2f} "
+                      f"残差={side_gap:+.2f} 前向离边界={abs(front_frac):.2f} "
                       f"pos=({px:.2f},{pz:.2f}) → 低头看脚下", flush=True)
                 self.pair_stage, self.pair_mine = "LOOK", 0
+                self.pair_align_rounds = 0
                 return list(NOOP)
 
             if self.pair_align >= PAIR_ALIGN_MAX:
-                print(f"[PAIR] step={self.step} 对齐步数用尽 横向={side_gap:+.2f} "
-                      f"前向={front_gap:+.2f} → 直接开挖", flush=True)
-                self.pair_stage, self.pair_mine = "LOOK", 0
+                # 用户定死：必须「对齐稳定后」才允许施工，绝不硬挖。
+                # 一轮对齐用尽 → 重新来一轮；连续 PAIR_ALIGN_ROUNDS 轮都不行才停手。
+                self.pair_align_rounds += 1
+                if self.pair_align_rounds >= PAIR_ALIGN_ROUNDS:
+                    print(f"[PAIR] step={self.step} 对齐 {self.pair_align_rounds} 轮仍不成 "
+                          f"横向={side_gap:+.2f} 前向={front_gap:+.2f} → 停手（不硬挖）",
+                          flush=True)
+                    self.mark_dig_failed()
+                    return list(NOOP)
+                self.pair_align = 0
+                print(f"[PAIR] step={self.step} 对齐一轮用尽 横向={side_gap:+.2f} "
+                      f"前向={front_gap:+.2f} → 再来一轮 "
+                      f"({self.pair_align_rounds}/{PAIR_ALIGN_ROUNDS})", flush=True)
                 return list(NOOP)
             self.pair_align += 1
             if abs(side_gap) > PAIR_ALIGN_TOL:
                 print(f"[PAIR] step={self.step} 横向平移 {'x' if side_axis == 0 else 'z'} "
                       f"残差={side_gap:+.2f}（第 {self.pair_align} 步）", flush=True)
                 return self.pair_strafe(observation, side_axis, side_gap)
-            print(f"[PAIR] step={self.step} 前向微调 残差={front_gap:+.2f}"
-                  f"（第 {self.pair_align} 步）", flush=True)
+            print(f"[PAIR] step={self.step} 前向微调 离边界={abs(front_frac):.2f} "
+                  f"还差={need_front:+.2f}（第 {self.pair_align} 步）", flush=True)
             return self.pair_forward(observation, front_gap, front_axis)
 
         # ================== ② 低头 90°，锁定「正站着的方块」 ==================
@@ -2207,12 +3129,14 @@ class Agent:
                 self.pair_last_y = y
                 return list(NOOP)
             self.pair_target = (int(cur[0]), int(cur[1]), int(cur[2]))
-            self.pair_slot_y = int(cur[1])   # 本列这一层的 y：邻列要比它「不高于」才算同层
+            self.pair_target2 = self.pair_second_block(observation, self.pair_target)
+            self.pair_blockers = 0        # 每层重新计数
+            self.pair_slot_y = int(cur[1])   # 本列这一层的 y
             self.pair_mine = 0
             self.pair_layer_y = y          # 本层开挖前的 y，用来判断「真的掉下去 1 格」
             self.pair_stage = "MINE"
-            print(f"[PAIR] step={self.step} 本列目标 {name}@{dist:.2f} 格={self.pair_target} "
-                  f"（脚下，非估算）", flush=True)
+            print(f"[PAIR] step={self.step} 第一格 {name}@{dist:.2f} 格={self.pair_target} "
+                  f"（脚下实拍，非估算）｜第二格由几何算出={self.pair_target2}", flush=True)
             return [0, 0, 0, 12, 12, 3, 0, 0]
 
         if self.pair_stage == "MINE":
@@ -2224,106 +3148,119 @@ class Agent:
             self.pair_stage = "CHECK"
             return list(NOOP)
 
-        # ================== ④ 低头复核脚下：不是实心就停手 ==================
+        # ================== ④ 防卫检验：看刚挖掉那格的**正下方** ==================
+        # 用坐标对准「那一格的下方」，不用低头 90° 直下 ——
+        # 人站在方块边界上，90° 射线正压在边界线上，命中哪一格由浮点决定，不可靠。
         if self.pair_stage == "CHECK":
-            pb = self.pitch_action(observation, PAIR_DOWN_PITCH)
-            if pb != 12:
-                return [0, 0, 0, pb, 12, 0, 0, 0]
+            below = (self.pair_target[0], self.pair_target[1] - 1, self.pair_target[2])
+            yb, pb = EnvPerception.aim_at(observation, *below)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
             if name in ("lava", "water") or name is None or name in NO_HIT:
-                print(f"[PAIR] step={self.step} 脚下是 {name} → 停手（不往空洞/流体里降）",
+                print(f"[PAIR] step={self.step} 第一格下方是 {name} → 停手（不往空洞/流体里降）",
                       flush=True)
-                self.dig_failed, self.phase = True, "S0"
+                self.mark_dig_failed()
                 return list(NOOP)
-            c1, _ = self.pair_other_col(observation)
-            print(f"[PAIR] step={self.step} 脚下 {name}@{dist:.2f} 实心 → 挖邻列 c={c1}",
+            print(f"[PAIR] step={self.step} 第一格 {self.pair_target} 下方 {name}@{dist:.2f} "
+                  f"实心 → 直接指向第二格 {self.pair_target2}", flush=True)
+            self.pair_stage, self.pair_mine = "AIM_SIDE", 0
+            return list(NOOP)
+
+        # ================== ⑤ 指向第二格：挖到挡路的就先清掉，一直到本层两格都通 =====
+        if self.pair_stage == "AIM_SIDE":
+            if self.pair_target2 is None:
+                print(f"[PAIR] step={self.step} 第二格坐标未知 → 回对齐", flush=True)
+                self.pair_stage = "ALIGN"
+                return list(NOOP)
+            if self.pair_blockers > PAIR_BLOCKER_MAX:
+                print(f"[PAIR] step={self.step} 挡路块已清 {self.pair_blockers} 块仍通不了 → 停手",
+                      flush=True)
+                self.mark_dig_failed()
+                return list(NOOP)
+            yb, pb = EnvPerception.aim_at(observation, *self.pair_target2)
+            if yb != 0 or pb != 12:
+                print(f"[PAIR] step={self.step} 指向第二格 {self.pair_target2} "
+                      f"yaw{yb:+d}格 pitch{pb - 12:+d}格", flush=True)
+                return self.aim(yb, pb)
+            # 已经摆到位 → 看准心实际落在哪一格，据此决定「挖」还是「本层已通」
+            if cur[0] is not None and name is not None and name not in NO_HIT:
+                hy = int(cur[1])
+                if hy >= self.pair_slot_y:
+                    # 本层或更高的实心块：要么就是第二格，要么是压在上面的挡路块 —— 都得挖
+                    tag = "第二格" if tuple(cur) == self.pair_target2 else "挡路块"
+                    self.pair_block = (int(cur[0]), hy, int(cur[2]))
+                    self.pair_mine = 0
+                    self.pair_stage = "MINE_SIDE"
+                    print(f"[PAIR] step={self.step} {tag} {name}@{dist:.2f} 格={self.pair_block}"
+                          f" → 开挖（本层 y={self.pair_slot_y}）", flush=True)
+                    return [0, 0, 0, 12, 12, 3, 0, 0]
+                print(f"[PAIR] step={self.step} 准心已低到 y={hy}（本层 {self.pair_slot_y}）"
+                      f"→ 本层两格已通，复位等下落", flush=True)
+                self.pair_stage = "RESET"
+                return list(NOOP)
+            print(f"[PAIR] step={self.step} 准心是 {name} → 本层两格已通，复位等下落",
                   flush=True)
-            self.pair_stage = "SIDE_TURN"
-            self.pair_pitch_deg = PAIR_SIDE_PITCH
+            self.pair_stage = "RESET"
             return list(NOOP)
-
-        # ================== ③ 转向「另一列」，抬头直到准心离开本列 ==================
-        if self.pair_stage == "SIDE_TURN":
-            c1, want_yaw = self.pair_other_col(observation)
-            cur = observation["orientation"]["yaw"]
-            dyaw = (want_yaw - cur + 540) % 360 - 180
-            if abs(dyaw) > 7:
-                yb = max(-12, min(12, int(round(dyaw / 15))))
-                print(f"[PAIR] step={self.step} 转向另一列 c={c1} "
-                      f"yaw {cur:.0f}° → {want_yaw:.0f}°，准备挖邻列", flush=True)
-                return self.turn(yb)
-            self.pair_pitch_deg = PAIR_SIDE_PITCH
-            self.pair_stage = "SIDE_SWEEP"
-            return list(NOOP)
-
-        if self.pair_stage == "SIDE_SWEEP":
-            pb = self.pitch_action(observation, self.pair_pitch_deg)
-            if pb != 12:
-                return [0, 0, 0, pb, 12, 0, 0, 0]
-            col = self.pair_col(observation)
-            hx, hz = hit.get("traced_block_x"), hit.get("traced_block_z")
-            hy = hit.get("traced_block_y")
-            on_own_col = hx is None or (int(hx), int(hz)) == col
-            if on_own_col:
-                if self.pair_pitch_deg <= PAIR_SIDE_MIN_PITCH:
-                    print(f"[PAIR] step={self.step} 抬头到 {self.pair_pitch_deg}° 仍在本列 "
-                          f"→ 邻列不可达，停手", flush=True)
-                    self.dig_failed, self.phase = True, "S0"
-                    return list(NOOP)
-                self.pair_pitch_deg -= 15
-                return list(NOOP)
-            # 准心已经离开本列了，但离开后命中的不一定就是「邻列同一层」那一格：
-            #   命中格比本列那层**高** → 是人身边的侧壁 / 草，先打掉再继续扫
-            #   命中格比本列那层**低** → 邻列这层已经是空的 → 两格通了，该下落
-            #   没命中                       → 邻列空 → 该下落
-            if name is None or name in NO_HIT:
-                print(f"[PAIR] step={self.step} 邻列没打到实体 → 本层两格已通，等下落",
-                      flush=True)
-                self.pair_stage, self.pair_wait = "DROP", PAIR_SETTLE
-                return list(NOOP)
-            gy = int(hy)
-            if self.pair_slot_y is not None and gy > self.pair_slot_y:
-                self.pair_target = (int(hx), gy, int(hz))
-                self.pair_mine = 0
-                self.pair_stage = "MINE_SIDE"
-                print(f"[PAIR] step={self.step} 邻列上方有挡路的 {name}@{dist:.2f} "
-                      f"格={self.pair_target} → 先打掉再扫", flush=True)
-                return [0, 0, 0, 12, 12, 3, 0, 0]
-            if self.pair_slot_y is not None and gy < self.pair_slot_y:
-                print(f"[PAIR] step={self.step} 邻列已低到 y={gy}（本列 {self.pair_slot_y}）"
-                      f"→ 本层两格已通，等下落", flush=True)
-                self.pair_stage, self.pair_wait = "DROP", PAIR_SETTLE
-                return list(NOOP)
-            self.pair_target = (int(hx), gy, int(hz))
-            self.pair_mine = 0
-            self.pair_stage = "MINE_SIDE"
-            print(f"[PAIR] step={self.step} 邻列目标 {name}@{dist:.2f} 格={self.pair_target} "
-                  f"俯仰={self.pair_pitch_deg}°（准心实际命中）", flush=True)
-            return [0, 0, 0, 12, 12, 3, 0, 0]
 
         if self.pair_stage == "MINE_SIDE":
-            if cur == self.pair_target and self.pair_mine < PAIR_MINE_MAX:
+            if cur == self.pair_block and self.pair_mine < PAIR_MINE_MAX:
                 self.pair_mine += 1
                 return [0, 0, 0, 12, 12, 3, 0, 0]
             if self.pair_mine >= PAIR_MINE_MAX:
-                print(f"[PAIR] step={self.step} 邻列那格打了 {self.pair_mine} 步还没破 → 停手",
+                print(f"[PAIR] step={self.step} 这一格打了 {self.pair_mine} 步还没破 → 停手",
                       flush=True)
-                self.dig_failed, self.phase = True, "S0"
+                self.mark_dig_failed()
                 return list(NOOP)
-            # 打完一格不急着下落：回到扫描，继续确认邻列这一层到底通没通
-            print(f"[PAIR] step={self.step} 邻列那格已破（{self.pair_mine} 步）→ 重扫邻列",
-                  flush=True)
-            self.pair_pitch_deg = PAIR_SIDE_PITCH
-            self.pair_stage = "SIDE_SWEEP"
+            if self.pair_block != self.pair_target2:
+                self.pair_blockers += 1
+                print(f"[PAIR] step={self.step} 挡路块 {self.pair_block} 已破"
+                      f"（{self.pair_mine} 步，累计 {self.pair_blockers}/{PAIR_BLOCKER_MAX}）"
+                      f" → 重新对准第二格", flush=True)
+            else:
+                print(f"[PAIR] step={self.step} 第二格已破（{self.pair_mine} 步）→ 视角复位",
+                      flush=True)
+                self.pair_stage = "RESET"
+                return list(NOOP)
+            self.pair_stage = "AIM_SIDE"
+            return list(NOOP)
+
+        # ================== ⑥ 视角复位（俯仰回 90°、朝向回基准）==================
+        if self.pair_stage == "RESET":
+            yaw_now = observation["orientation"]["yaw"]
+            snap = self.pair_base_yaw if self.pair_base_yaw is not None else yaw_now
+            dyaw = (snap - yaw_now + 540) % 360 - 180
+            pb = self.pitch_action(observation, PAIR_DOWN_PITCH)
+            if abs(dyaw) > 7 or pb != 12:
+                yb = 0 if abs(dyaw) <= 7 else max(-12, min(12, int(round(dyaw / 15))))
+                print(f"[PAIR] step={self.step} 视角复位 yaw{dyaw:+.0f}° "
+                      f"pitch→{PAIR_DOWN_PITCH}°", flush=True)
+                return self.aim(yb, pb)
+            self.pair_stage, self.pair_wait = "DROP", PAIR_SETTLE
             return list(NOOP)
 
         # ================== ⑤ 等下落 1 格 → 下一层 ==================
         if self.pair_stage == "DROP":
             if self.pair_layer_y is not None and y <= self.pair_layer_y - 0.4:
-                print(f"[PAIR] step={self.step} 落到 y={y:.2f} 圆石={cob} → 下一层",
-                      flush=True)
                 self.dig_y0 = y
-                self.pair_stage, self.pair_align, self.pair_mine = "ALIGN", 0, 0
                 self.pair_retry = 0
+                # 用户定死：施工开始后人不横移 → 交界关系天然保持，不必每层重新对齐。
+                # 只做一次廉价残差校验，真漂了才回 ALIGN。
+                gx, gz = self.pair_frac(observation["position"])
+                side_axis, front_axis = self.pair_axes(observation)
+                side_gap = (gx if side_axis == 0 else gz) - PAIR_TARGET_FRAC
+                front_frac = (gx if front_axis == 0 else gz)
+                need_front = max(0.0, PAIR_EDGE_SAFE - abs(front_frac))
+                if need_front == 0.0 and abs(side_gap) <= PAIR_ALIGN_TOL:
+                    self.pair_stage, self.pair_mine = "LOOK", 0
+                    print(f"[PAIR] step={self.step} 落到 y={y:.2f} 圆石={cob} → 下一层"
+                          f"（交界保持 横向{side_gap:+.2f} 前向离边界{abs(front_frac):.2f}，免对齐）",
+                          flush=True)
+                else:
+                    self.pair_stage, self.pair_align = "ALIGN", 0
+                    print(f"[PAIR] step={self.step} 落到 y={y:.2f} 但残差漂了 "
+                          f"横向{side_gap:+.2f} 前向离边界{abs(front_frac):.2f} → 重新对齐",
+                          flush=True)
                 return list(NOOP)
             if self.pair_wait > 0:
                 self.pair_wait -= 1
@@ -2334,7 +3271,7 @@ class Agent:
             if self.pair_retry > PAIR_DROP_RETRY:
                 print(f"[PAIR] step={self.step} 连续 {self.pair_retry} 次没下落(y={y:.2f}) "
                       f"→ 停手", flush=True)
-                self.dig_failed, self.phase = True, "S0"
+                self.mark_dig_failed()
                 return list(NOOP)
             print(f"[PAIR] step={self.step} 没下落(y={y:.2f}) → 重新对齐再挖 "
                   f"({self.pair_retry}/{PAIR_DROP_RETRY})", flush=True)
@@ -2502,6 +3439,7 @@ class Agent:
                 return list(NOOP)
             self.tbl_tries = 0
             self.tbl_stage = "PLACE"
+            self.tbl_ground = tgt          # 记下「被对准的地面格」，工作台落在它正上方一格
             self.tables_before = inv.get("crafting_table", 0)
             self.place_pending = True
             print(f"[TABLE] step={self.step} 对准 b 的地面 {name}@{dist:.2f} 目标={tgt} → 放置 "
@@ -2516,13 +3454,19 @@ class Agent:
         if self.tbl_stage == "VERIFY":
             if inv.get("crafting_table", 0) < self.tables_before:
                 self.placed_table = True
-                # 工作台坐标由「对准的那一格 + 顶面法线」推出：目标格是 b 格下方地面，
-                # 方块落在它正上方，也就是人脚所在的那一层。
-                base = int(math.floor(py))
-                if self.tbl_axis == 0:
-                    self.table_pos = (self.tbl_b, base, int(math.floor(pz)))
+                # 工作台=「被对准的那一格的正上方一格」。
+                # 不能用人脚高度反推：井里 b 列地面常常比 a 列高一格，
+                # 用 floor(py) 会算到地面那一格 → 对准的是地面而不是工作台 →
+                # 俯仰差 40° 以上 → 环境不认这张台 → craftable 里 3x3 全消失。
+                if self.tbl_ground is not None:
+                    self.table_pos = (self.tbl_ground[0], self.tbl_ground[1] + 1,
+                                      self.tbl_ground[2])
                 else:
-                    self.table_pos = (int(math.floor(px)), base, self.tbl_b)
+                    base = int(math.floor(py)) + 1
+                    if self.tbl_axis == 0:
+                        self.table_pos = (self.tbl_b, base, int(math.floor(pz)))
+                    else:
+                        self.table_pos = (int(math.floor(px)), base, self.tbl_b)
                 # 用户定死：工作台**所有情况下**都是「合成完后破坏回收」。
                 self.need_teardown = True
                 self.place_pending = False

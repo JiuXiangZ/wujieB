@@ -6,7 +6,7 @@
   },
   "agent": {
     "max_output_tokens": 64,
-    "max_asks": 12,
-    "max_calls": 40
+    "max_asks": 200,
+    "max_calls": 300
   }
 }

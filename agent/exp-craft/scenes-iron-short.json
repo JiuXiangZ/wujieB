@@ -1,0 +1,24 @@
+[
+  {
+    "id": "iron-short-44",
+    "label": "短跑：只验矿道能不能走起来（400 步，离线）· seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 1200,
+    "goals": ["iron_ore"],
+    "objective_labels": ["挖到铁矿石"],
+    "initial_inventory": [
+      { "slot": "mainhand", "name": "stone_pickaxe", "variant": 0, "quantity": 1 },
+      { "slot": 1, "name": "furnace", "variant": 0, "quantity": 1 },
+      { "slot": 2, "name": "crafting_table", "variant": 0, "quantity": 1 },
+      { "slot": 3, "name": "stick", "variant": 0, "quantity": 4 },
+      { "slot": 4, "name": "planks", "variant": 0, "quantity": 4 },
+      { "slot": 5, "name": "stone_pickaxe", "variant": 0, "quantity": 2 }
+    ],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]

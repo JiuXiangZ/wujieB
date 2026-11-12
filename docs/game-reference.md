@@ -1,8 +1,9 @@
 # 无界探索（B 赛道）· 参数速查
 
 > 用途：写策略前必须记住的两张表（观测 12 字段 + 动作 8 数字）及配套机制。
-> 来源：官方开发包 `wujie-world-starter` 内的 `evaluation_adapters/pdf_runner.py`、`model_agent.py`、`minecraft_actions.py`、`action_items.json`；以及本地实跑产物 `practice-output/`。
-> 结论以官方代码为准，标注「待实测」的条目尚未验证。
+> 来源：官方开发包 `wujie-world-starter` 内的 `evaluation_adapters/pdf_runner.py`、`model_agent.py`、`minecraft_actions.py`、`action_items.json`；镜像内 Malmo 源码；以及本地实跑产物 `practice-output/`。
+> 结论以官方代码与实测日志为准，标注「待实测」的条目尚未验证。
+> **最后更新：2026-11-12**（依 `DailyProgress.md` 2026-11-11 各节补充 §11–§16，并补 §8 的后退/惯性/坠落三项）。
 
 ---
 
@@ -134,6 +135,12 @@
 - 跳（下标 2 = 1）：最高 **+1.25 格**，滞空约 **10 步（0.5 s）**；**空中水平推进力很弱**（每步 0.02~0.05 格，地面是 0.216）
 - **没有自动跳跃**：只按前进撞 1 格台阶 → 水平位移**永久归零**、y 不动（卡死在离墙 0.3 m 处）；必须在**前进的同时按下标 2 = 1** 才能上台阶
 - **撞墙 = 完全瘫住**：不自动绕行、不自动跳
+- **后退是原生参数**：`index0 = 2`，ramp `0.133 → 0.171 → 0.191 → 0.202 → 0.208`（与前进同量级，相对当前朝向）
+  - **注意**：后退会制造「连续 3 步位移 ≈ 0」的**假受阻**（`0.016 / 0.009 / 0.005`），行走模块已取消「后退再前进」的脱困写法
+- **转向可一步到位**：`yaw` 位发 0 → 一步 **−180°**；`pitch` 位 6 → 抬头 90°、18 → 低头 90°，**均 1 步完成**（不是"连发 12 次"）
+- **惯性**：松开前进后仍滑行约 **7 步 / 0.25 米**；前进切后退的第 1 步只走 `0.064`
+- **坠落**：4 格落地扣 1 HP（`伤害 = 落差 − 3`，**3 格内无伤**）；自由落体签名是 Δy 从 −0.08 逐级增大到 **−0.66**、持续约 10 步；伤害在**落地后第 2 步**才反映在 `health`
+- **准心距离 = 0.3 + 实际间距**（间距 0.204 → 读数 0.504；贴住 → 0.300）
 
 ---
 
@@ -182,4 +189,243 @@
 - §9「楼梯方块 stairs」= **0.5 格高的楼梯方块**，属忽略范围
 
 **已知局限**：`1.30` **无法区分**「连续台阶」与「1 格台阶 + 紧贴其后的 2 格墙」—— 两者读数相同。**无需在入口区分**：跳一次后重新进入受阻判定即可。
+
+---
+
+## 11 · 合成 / 装备 / 放置 / 熔炼（动作接口与配方）
+
+| 操作 | 动作位 | 语义 |
+|---|---|---|
+| 合成或熔炼 | `[5]=4`，`[6]=物品编号` | **一次性**，绝不能跨步重复（会连做 20 次把材料烧光） |
+| 装备 | `[5]=5`，`[7]=槽位` | 一次性；实测装备木镐后挖石从 156 步/块降到 ~28 步/块 |
+| 放置 | `[5]=6`，`[7]=槽位` | 一次性；**成功判据 = 物品从背包消失**（实测） |
+| 丢弃 / 销毁 | `[5]=2` / `[5]=7` | **禁止用 7**：背包为空时会抛 `ValueError: Trying to destroy air` 整局崩 |
+
+**物品编号**（来源 `action_items.json`；标 ✅ 的是本地已实跑用过的）
+
+| 物品 | 编号 | 物品 | 编号 |
+|---|---|---|---|
+| `crafting_table` | 7 ✅ | `iron_pickaxe` | 146 |
+| `planks` | 29 ✅ | `stone_pickaxe` | 207 ✅ |
+| `stick` | 41 ✅ | `wooden_pickaxe` | 219 ✅ |
+| `torch` | 48 | `coal` | 227 |
+| `furnace` | 119 ✅ | `iron_ingot` | 239 |
+
+**配方与材料账**
+
+- `1 × log/log2 → 4 × planks`；`2 × planks → 4 × stick`
+- `planks`(29) 与 `stick`(41) 是 **2×2 配方，不需要工作台**
+- **3×3（必须有工作台）**：`wooden_pickaxe` = 3 planks + 2 stick ｜ `stone_pickaxe` = 3 cobblestone + 2 stick ｜ `furnace` = 8 cobblestone ｜ `iron_pickaxe` = 3 iron_ingot + 2 stick
+- **「木镐也是 3×3」这条最容易丢**：丢掉它就会出现「不放工作台直接合木镐」→ `craft[219]` 连发几十次全败（已踩过）
+- 木制全套需 **9 planks = 3 个原木**（4→工作台、2→4 木棍、3→木镐）
+
+---
+
+## 12 · 工作台可用性判定（源码判据 + 两个实测反例）
+
+**源码判据**（镜像内 `NearbyCraftCommandsImplementation.java` 的 `hasNearbyCraftingTable()`，链到 `nearby_tools.table`）：
+
+1. 头部 `(posX, posY+1.6, posZ)` 到**方块中心**的平方距离 **≤ 25**（即 ≤ 5 格）；
+2. 必须 `lookVec · toBlock > 0`（在正前方）；
+3. **水平偏差 ≤ ±35°**（`min(1, W/H) × fov/2`）；
+4. **垂直偏差 ≤ ±21.9°**（`min(1, H/W) × fov/2`，640×400 画面）。
+
+**两个实测反例 —— 两个高层字段都不可信**
+
+| 字段 | 反例 | 结论 |
+|---|---|---|
+| `nearby_tools.table` | seed 42：工作台在眼前 **0.68 m**、准心已命中 `crafting_table`，该字段仍是 `false` | **不可信**，不能当「认不认这张台」的判据 |
+| `craftable` | seed 44：背包有 2 个原木，返回 `[]`；另有「只出 2×2 物品、3×3 全消失」＝环境没认工作台 | **不可信**，配方要按库存自己推 |
+
+**可靠判据**
+
+- 「环境认不认这张工作台」→ 看 **`craftable` 里有没有 3×3 物品**（只剩 `stick`/`crafting_table` 等 2×2 → 不认）
+- 「放置成没成功」→ 看 **物品是否从背包消失**
+- 合成前必须先把准心 `aim_at` 到工作台，否则（垂直偏差 40° > 21.9°）一定不认
+
+> 一句话：**能由背包事实推出来的结论，就不要相信环境给的高层摘要。**
+
+---
+
+## 13 · 下矿（两格宽 PAIR）实测参数
+
+> **口径（2026-11-12 定）**：`dig_pair`（两格交界下挖）是**唯一主路径**。`dig_vertical`（1 格竖井）与 `dig_alt`（交替挖、靠 `floor(y)−1` 猜目标格）只是我们**尝试过的思路的存档**，代码留着但不在主路径上 —— **不是备用方案，也不得回切**。
+
+- **站位**：人必须**跨在两格交界**——一轴取**格边界 0.0**、另一轴取**格中心 0.5**。两轴都取边界会跨到 **4 格**，挖哪格都不掉。
+- **两格怎么定位（2026-11-12 改）**：**第一格**取自低头 90° 的准心 `traced_block`（浮点落在边界哪一侧都行，不用预判）；**第二格**由跨列几何算出（同层、邻列，`pair_second_block`），用 `aim_at` **按实际 yaw/pitch 算出让准心对准它的角度、一次摆到位**再核对准心 —— **不再「转 90° 慢慢抬头扫」，也没有任何写死的角度常量**。
+- **防卫检验只做第一格**：挖掉第一格后，用 `aim_at` 对准「它的正下方」，读到 fluid / 空气 / 无命中就停手。**第二格不用再验** —— AABB 跨两格，第一格下方实心就一定有支撑，落不到空洞里。
+- **对齐规则（2026-11-12 定）**：① **必须对齐稳定后才允许施工**，对齐一轮用尽就再来一轮（`PAIR_ALIGN_ROUNDS=3`），3 轮仍不成 → 停手回 S0，**绝不硬挖**；② **施工开始后不再每层重新对齐** —— 人不横移，交界关系天然保持，每层只做一次残差校验，真漂了才回 `ALIGN`。
+- 视角复位 = 俯仰回 90°、朝向回基准，然后等下落 1 格进下一层。
+- 每层 y 降 **1**，每层约 **60~70 步**（含复位全套；离线假世界自检 A/B 为 75 / 85 步拿满 11 圆石）。
+- 4 个种子拿到圆石（y 66 → 石层）：**184 / 239 / 287 / 326 步**（`deaths 0` / `invalid 0` / `tokens 0`）。
+- **井里放工作台不能用「脚前地面」**：1 格竖井里人占唯一空格，实测连试 **232 次全败** → 平移到一格、把工作台放到**邻格**。
+- 井内工作台事务实测步数：**放 9 步 → 合成 4 步 → 拆 76 步 → 复位 8 步**。
+  - 拆 76 步是**物理下限**：工作台硬度 2.5、手持镐子被算错工具 → 徒手 3.75 s ≈ 75 tick。
+
+---
+
+## 14 · 工具等级与采掘成本
+
+- 徒手挖石 **156 步/块** → 装备木镐后 **~28 步/块**。
+- **铁矿必须用石镐**才能挖出掉落物；挖石又需要木镐级 → **石器档是铁器档的必经门槛，跳不过去**。
+- 判当前工具够不够：`crosshair_hit.harvest_level`、`is_tool_not_required`（这两个字段可直接用）。
+
+---
+
+## 15 · 岩浆与铁矿分布（Minecraft 1.11.2，来源 Wiki **非本机实测**）
+
+- **y < 11 的洞穴 / 峡谷空腔被岩浆直接填充**（`12w30a` 起生效，1.17 的 `21w06a` 才取消）。
+- 铁矿：每区块 **20 次尝试 × 矿脉 9 块**，**Y 0–64 均匀分布**；**y ≥ 64 完全没有**。
+- 推论：铁矿**没有「最优层」**（y=5 与 y=54 密度相同）→ 最优层由**步数成本**决定 → **采矿层 y ≈ 45–54**（省竖井步数、避开主力岩浆带、密度不减）。
+- 矿脉是 9 块一窝，熔 3 个铁锭只需 3 块 → 目标是「**撞见一个矿脉**」，不是「找三个分散的矿」。
+
+---
+
+## 16 · 45° 下视反解地面高度（`g_of`，已实现为工具）
+
+```
+g = EYE_H − d / √2        # EYE_H = 1.62；d = 45° 下视时准心读数
+```
+
+| `d` 读数 | `g` | 前方是什么 |
+|---|---|---|
+| ≈0.42 | +1.3 | 墙（射线打在立面） |
+| ≈0.88 | +1.0 | 1 格台阶 → 可跳 |
+| ≈2.29 | 0 | 平地 → 放心走 |
+| ≈3.96 | −1.2 | 1 格下坡 → 可走（无损） |
+| ≈7.95 | −4.0 | 4 格断崖 → **禁止** |
+| `none_in_range` | 极深 | 深谷 → **禁止** |
+
+- **覆盖范围只有前方约 1.62 米**（≈7 步行程）→ 不能「测一次走到底」，要复测。
+- **用法约定**：只在需要时探测（准心 `none_in_range` / 刚结束一段下降 / 即将进入禁行扇区 / 每 N 步巡检），**不要每步都测**。
+
+---
+
+## 17 · 本机联调环境（要调模型必须走这条路）
+
+> 平台正式测评**不需要**这套：那时 `model_api.py` 优先读 `EVALUATION_API_URL`（容器内 `127.0.0.1` 计量网关，不出外网）。本节只用于**本地练习时调真模型**。
+
+### 17.1 为什么必须有代理
+
+容器 bridge 网络的出站 HTTPS 被拦（容器直连 `api.deepseek.com` = `TLS/SSL connection has been closed (EOF)`，`--network host` 也一样）；而 `docker-desktop` 这个 WSL 发行版自己出站正常。所以必须在 `docker-desktop` WSL 里起一个代理，让容器通过它出网。
+
+**网络事实（实测，别凭直觉改）**
+
+| 项 | 事实 |
+|---|---|
+| 容器内 `host.docker.internal` | → `192.168.65.254`，**不可用**（8899 refused） |
+| `docker-desktop` WSL 的 `eth0` | → `172.28.95.253`，**容器可以直连** |
+| 宿主机 `0.0.0.0:8899` | 容器连不上（防火墙加不了规则，非管理员） |
+| Ubuntu WSL | 与容器网络隔离，容器连它 timeout |
+| bridge 网关 `172.17.0.1` | 容器连它的 8899 **不通** |
+
+### 17.2 部署（Docker Desktop 重启后要重做）
+
+```powershell
+# 1) 给 docker-desktop WSL 装 python3（重启会丢，幂等可重复执行）
+wsl -d docker-desktop -- apk add --no-cache python3
+
+# 2) 复制代理脚本进去（脚本本体 B\proxy.py）
+$p = wsl -d docker-desktop -- wslpath -u "E:/Competition/AI edgeless cup/B/proxy.py"
+wsl -d docker-desktop -- cp "$p" /tmp/proxy.py
+
+# 3) 后台启动代理
+Start-Process -FilePath "wsl.exe" -ArgumentList "-d","docker-desktop","python3","-u","/tmp/proxy.py" -WindowStyle Hidden
+Start-Sleep -Seconds 3
+
+# 4) 验证监听 + 验证容器可达
+wsl -d docker-desktop -- netstat -tlnp | Select-String 8899
+docker run --rm --platform linux/amd64 --entrypoint python3 streetartist/uestc-minecraft-controller -c "import socket;s=socket.socket();s.settimeout(3);s.connect(('172.28.95.253',8899));print('OPEN');s.close()"
+```
+
+### 17.3 跑一局的完整命令
+
+```powershell
+$root = "E:\Competition\AI edgeless cup\B"
+$key  = ((Get-Content (Join-Path $root ".env") | Where-Object {$_ -like 'DS_API_KEY=*'}) -split '=',2)[1].Trim()
+
+# 打包（agent.zip 被占用时，先打到临时目录再替换）
+Compress-Archive -Path "$root\agent\exp-craft\agent.py","$root\agent\exp-craft\config.json" `
+  -DestinationPath "$root\agent\exp-craft\agent.zip" -Force
+
+docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap 4g --pids-limit 512 --shm-size 512m `
+  --mount "type=bind,source=$root,target=/workspace" --workdir /tmp `
+  -e PYTHONPATH=/workspace -e PYTHONDONTWRITEBYTECODE=1 `
+  -e HTTPS_PROXY=http://172.28.95.253:8899 -e HTTP_PROXY=http://172.28.95.253:8899 `
+  -e NO_PROXY=127.0.0.1,localhost,0.0.0.0 `
+  -e UESTC_MODEL_API_KEY=$key -e UESTC_MODEL_NAME=deepseek-chat `
+  -e UESTC_MODEL_API_URL=https://api.deepseek.com/v1/chat/completions `
+  --entrypoint xvfb-run docker.io/streetartist/uestc-minecraft-controller -a python3 -u /workspace/wujie-world-starter/practice.py `
+  --package "/workspace/agent/exp-craft/agent.zip" --scenes "/workspace/agent/exp-craft/scenes-stonefull.json" `
+  --output "/workspace/agent/exp-craft/practice-output"
+```
+
+判读：`evidence\<n>\outcome.json` 里 `termination` = `tutorial_goals` 为达标、`tutorial_step_limit` 为步数耗尽；`api.calls` / `api.tokens` 看用量。
+
+### 17.4 四个必踩的坑
+
+| 坑 | 现象 | 处置 |
+|---|---|---|
+| **缺 `NO_PROXY`** | 容器内 `model_gateway` 在 `127.0.0.1:<随机端口>` 起本地计量网关，被 `HTTP_PROXY` 劫持转发出去 → 目标端口不可达 → **0 步断连** | **必须**带 `NO_PROXY=127.0.0.1,localhost,0.0.0.0` |
+| 代理 target 带 path | `invalid literal for int(): '38187/v1/chat/completions'` | 解析 host:port 前先去 path/query |
+| 包内缺 `config.json` | 直接 `runtime_error`，0 步 | zip 根目录必须**同时**有 `agent.py` 和 `config.json` |
+| `.ps1` 含中文 | PowerShell 5.1 读无 BOM UTF-8 会乱码 | `.ps1` 一律写**纯 ASCII**；`.json`/`.py` 只用文件工具改 |
+
+另：WSL2 会把 WSL 端口转发到 Windows 的 `localhost` —— 若 Windows 侧 `127.0.0.1:8899` 行为诡异（"报错说代理有问题但代理日志一条记录都没有"），先 `wsl -d docker-desktop -- pkill -f /tmp/proxy.py` 释放端口。
+
+### 17.5 代理是易失的（2026-11-12 实测）
+
+代理是**随工具调用启动的临时进程，调用一结束就被回收**。症状有两种：
+
+- `termination = accounting_error`（`calls = 0`，几秒内结束）；`fault` 写着「上游用量无法确认…URLError」
+- 或者每次模型调用都超时 → 步数照走但一分钟走不到 20 步（实测 27 分钟只走 2205 步）
+
+**处置：一次实验一个代理** —— 在**同一个命令里**「启动代理 → 容器内验证返回 401 → 立即跑这一局」。失败就重启代理重跑，不要在四五个实验之间复用同一个代理进程。
+
+---
+
+## 18 · 水平矿道（TUNNEL）实测参数（2026-11-12）
+
+### 18.1 三层格号（几何，必须先记清楚）
+
+脚底在 `y` 时：
+
+| 部位 | 格号 | 说明 |
+|---|---|---|
+| 头格 | `floor(y)+1` | 先挖它 |
+| 脚格 | `floor(y)` | 再挖它 |
+| 地板 | `floor(y)-1` | **必须留着当路**，只核验不挖 |
+
+> 常见错误：把 `floor(y)` 当头格、`floor(y)-1` 当地板 → 实际在挖地板，地板核验就会对着更下面一格，必然失败。
+
+### 18.2 目标深度
+
+- **目标深度 `y = 52`**（[我] 2026-11-12 定）。理由见 §15：铁矿 y 0–64 均匀、y≥64 没有、y<11 被岩浆灌满，52 在富集带内且省竖井步数。
+- 下降成本：从地表 y≈66 到 y=52 共 **14 层，每层约 45 步 → 合计约 627 步**（`scenes-iron.json` 实测）。
+
+### 18.3 单格成本与命中率
+
+| 项 | 实测值 | 来源 |
+|---|---|---|
+| 每格矿道（挖头格+脚格+走一格） | 约 **46 步** | 不扫侧壁的版本 |
+| 每格矿道（含八向扫描） | 约 **63~83 步** | 短局 7 格/1200 步；长局 49 格 |
+| 八向扫描 | 10 次读数（前方/左90/左下45/回正/右90/右上45/回平视/抬头/低头/回平视） | — |
+| **只挖穿不扫描** | **58 格 0 铁矿** | 长局实测 |
+| **加八向扫描** | **49 格撞见 2 块铁矿** | `world-jnvnp8r2`，4717 步达成 `tutorial_goals` |
+
+### 18.4 地板核验判据
+
+对准「地板」那一格后，**核验准心命中的 `traced_block` 是否等于该坐标**：
+
+- 相等且不是 `lava` / `water` → 可通行
+- 不相等 / 未命中 / 流体 → 视为前方有空洞，走分支循环（+90° → −180° → 朝来路回退 3 格）
+
+### 18.5 已知坑
+
+| 坑 | 现象 | 处置 |
+|---|---|---|
+| 目标格每步重算 | 目标随人前进而移动，永远到不了（前进 497 次原地撞墙） | 进走步阶段时**固定**目标格 |
+| 1 格宽坑道身体卡侧壁 | PAIR 出口的人跨在边界上，身体一半在隔壁列 | **先挖开那一列两格，再横移进去**（顺序不能反） |
+| 侧壁用 `aim_at` 精瞄 | 15° 量化不收敛，越瞄越偏 | 扫描只转头读数，不做精确对准 |
+| 格中心判据 | `+0.5` 与 `−0.5` 都是格中心，只认一个会白走一格 | 判「离方块边界 ≥0.30」 |
 
