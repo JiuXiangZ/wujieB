@@ -1585,17 +1585,22 @@ class Agent:
     # → ③按坐标核验地板 → ④居中走进去。
     # 地板核验失败时按【分支循环】换向；分支走完进【回退循环】：沿来路退 3 格再试。
     TUN_SCAN_SEQ = (
-        (0, 0),      # 0 前方平视      （走进去后先看正前方）
-        (-6, 0),     # 1 左转 90°
-        (-6, 45),    # 2 下转 45°（左下方）
-        (0, 0),      # 3 右转 90° 回前方
-        (6, 0),      # 4 右转 90° 朝右
-        (6, -45),    # 5 上转 45°（右上方）
-        (0, 0),      # 6 回调平视
-        (0, -90),    # 7 抬头看头顶
-        (0, 90),     # 8 低头看脚底
-        (0, 0),      # 9 回平视
+        (0, 0),      # 0 正 · 平    （前方平视 = 头格那层）
+        (-6, 0),     # 1 左 · 平    （左转 90°）
+        (-6, 60),    # 2 左 · 下方  （左转 90° 低头 60°：不挖掉平层也看得见下层）
+        (6, 0),      # 3 右 · 平    （从左侧一步转到右侧，180°）
+        (6, 60),     # 4 右 · 下方  （右转 90° 低头 60°）
+        (0, 0),      # 5 正 · 平    （回正；读数与 0 位重复）
+        (0, 60),     # 6 正 · 下方  （前方低头 60°：前方那格的下一层）
+        (0, -90),    # 7 头上       （抬头 90°）
+        (0, 90),     # 8 脚下       （低头 90°）
+        (0, 0),      # 9 回平视     （复位用）
     )
+    # 真正要看的 8 个方块：正平 / 正下 / 左平 / 左下 / 右平 / 右下 / 头上 / 脚下。
+    # 为什么低头是 60° 而不是 45°：眼睛在脚底上方 1.62 格、正对邻列出面距离 0.5 格，
+    # 45° 射线到达邻列时仍在「平」那层（实测 steps.jsonl 步 4537：站格中心、低头 45°
+    # 打到的是左邻平层），只有把平层先挖掉才看得见下层。压到 60° 后射线进入邻列时已经
+    # 降到脚底层，不挖平层也能直接读到「左下 / 右下」；站位偏心 ±0.43 格内都成立。
     TUN_BRANCH = (6, -12, -6, 6, -12, -6)   # 分支循环的转向序列（±15° 档位）
 
     def _tun_yaw_of(self, heading):
@@ -1677,6 +1682,7 @@ class Agent:
             self.tun_center_try, self.tun_clear_n = 0, 0
             self.tun_clear, self.tun_entry = None, None
             self.tun_first_block = True
+            self._vein_init()          # 矿脉阶段（⑦）状态清零
             print(f"[TUN2] step={self.step} 开始 y={py:.2f} 方向={self.tun_hdir} "
                   f"手持={self.equipped_name(observation)}", flush=True)
 
@@ -1690,7 +1696,19 @@ class Agent:
         if act is not None:
             return act
 
+        # ---- 矿脉阶段进行中 → 交给它，不走矿道流程 ----
+        if self.vein is not None:
+            return self.vein_step(observation)
+
         # ---- 0 · 回平视 ----
+        if self.tun_v2_stage == "RESTORE_TUN":
+            # 矿脉阶段结束后：先把朝向复位到矿道方向、俯仰回平视
+            act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+            if act is not None:
+                return act
+            self.tun_v2_stage = "LEVEL"
+            return list(NOOP)
+
         if self.tun_v2_stage == "LEVEL":
             act = self._tun_face(observation, observation["orientation"]["yaw"], 0.0)
             if act is not None:
@@ -1702,12 +1720,27 @@ class Agent:
         # ---- 1 · 8 向读数（转视角 = 核验该相对位置的方块是不是铁矿）----
         if self.tun_v2_stage == "SCAN":
             if self.tun_scan_i >= len(self.TUN_SCAN_SEQ):
-                ore = [c for n, c in self.tun_seen if n == "iron_ore" and c[0] is not None]
+                # [我] 2026-11-12：同一轮同时扫到「头上 / 脚下」和其它方向的矿时，
+                # 优先挖其它方向；只有其它方向都没有，才动头上 / 脚下。同级按扫描顺序。
+                ore = [(1 if slot in (7, 8) else 0, i, slot, c)
+                       for i, (n, c, slot) in enumerate(self.tun_seen)
+                       if n == "iron_ore" and c[0] is not None]
+                ore.sort(key=lambda item: (item[0], item[1]))
                 if ore:
-                    self.tun_ore, self.tun_mine = ore[0], 0
-                    print(f"[TUN2] step={self.step} 扫描发现铁矿 {self.tun_ore} → 挖",
-                          flush=True)
-                    self.tun_v2_stage = "ORE_AIM"
+                    pri, _i, slot, cell = ore[0]
+                    if self.vein_mined >= self.VEIN_NEED:
+                        print(f"[TUN2] step={self.step} 已挖够 {self.vein_mined} 块铁矿"
+                              f" → 不再挖矿，继续掘进", flush=True)
+                        self.tun_v2_stage = "AIM_U"
+                        return list(NOOP)
+                    rest = [(s, c) for _p, _j, s, c in ore[1:]]
+                    print(f"[TUN2] step={self.step} 扫描发现铁矿 {cell}（扫描位 {slot}，"
+                          f"{'次优先：头顶/脚下' if pri else '优先：侧/前'}），"
+                          f"本轮另有 {len(rest)} 处矿备选 → 进矿脉阶段", flush=True)
+                    self.vein_start(observation, cell, slot, rest)
+                    if self.vein is None:
+                        # 这块是「头上」→ 不挖，继续掘进
+                        self.tun_v2_stage = "AIM_U"
                     return list(NOOP)
                 self.tun_v2_stage = "AIM_U"
                 return list(NOOP)
@@ -1716,7 +1749,7 @@ class Agent:
             act = self._tun_face(observation, target, float(pitch_abs))
             if act is not None:
                 return act
-            self.tun_seen.append((name, cur))     # 朝向已到位，记录这一处的读数
+            self.tun_seen.append((name, cur, self.tun_scan_i))   # 朝向到位，记读数 + 扫描位
             self.tun_scan_i += 1
             return list(NOOP)
 
@@ -1928,6 +1961,299 @@ class Agent:
         if yb == 0 and pb == 12:
             return None
         return self.aim(yb, pb)
+
+    # ================= ⑦ 矿脉（按 [我] 2026-11-12 口述）=================
+    # 口诀：坐标对准破坏那块矿 → a 破坏同列「上/下剩下那格」形成两格高、与原矿道相接
+    #      → 验这两格下方有无坠落风险 → b 核对新露出的邻格
+    #        （只有第一块矿按「正面 / 左右」分规则，之后一律正面规则）
+    #      → 前移到刚挖出的空腔中央 → 对准并破坏那块 → 回 a。
+    # 只数「本地挖掉的块」：背包数量有拾取延迟（实测要走到掉落点才入包）。
+    VEIN_NEED = 3
+    VEIN_SLOT_CASE = {0: ("FRONT", 1), 5: ("FRONT", 1), 9: ("FRONT", 1),
+                      6: ("FRONT", 0),
+                      1: ("LEFT", 1), 2: ("LEFT", 0),
+                      3: ("RIGHT", 1), 4: ("RIGHT", 0),
+                      7: ("UP", 0), 8: ("DOWN", 0)}
+
+    def _vein_init(self):
+        self.vein = None
+        self.vein_mined = 0
+
+    def _vein_done(self, why):
+        """一段矿脉结束：先复位朝向 + 平视，再回矿道（[我] 2026-11-12）。"""
+        print(f"[VEIN] step={self.step} {why} → 复位平视后回矿道"
+              f"（本窝共挖 {self.vein_mined} 块）", flush=True)
+        self.vein = None
+        self.tun_seen, self.tun_scan_i = [], 0
+        self.tun_v2_stage = "RESTORE_TUN"
+        return list(NOOP)
+
+    def vein_start(self, observation, cell, slot, pending=None):
+        """扫描发现第一块矿 → 建矿脉状态。
+
+        pending：同一轮扫描里还看到的其它矿 [(slot, cell), ...]，
+        当前这块挖不动/这段矿挖完时会依次改试它们（[我] 2026-11-12）。
+        """
+        if not self._vein_begin(observation, cell, slot):
+            return
+        self.vein["pending"] = list(pending or [])
+
+    def _vein_begin(self, observation, cell, slot):
+        """建一份矿脉状态；返回 False 表示这块按规则不挖（头顶）。"""
+        case, _layer = self.VEIN_SLOT_CASE.get(slot, ("FRONT", 1))
+        if case == "UP":
+            # [我] 2026-11-12：头顶的矿一律不挖（天花板上面可能是沙砾，挖了会塌）
+            print(f"[VEIN] step={self.step} 头上铁矿 {cell} 不挖（规则：不挖天花板）"
+                  f" → 跳过", flush=True)
+            return False
+        px, py, pz = observation["position"]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        ox, oy, oz = cell
+        dx, dz = ox - cx, oz - cz
+        if dx == 0 and dz == 0:
+            u = tuple(self.tun_hdir)
+        elif abs(dx) >= abs(dz):
+            u = (1 if dx > 0 else -1, 0)
+        else:
+            u = (0, 1 if dz > 0 else -1)
+        rule = "SIDE" if case in ("LEFT", "RIGHT") else "FRONT"
+        self.vein = {"stage": "MINE", "target": (ox, oy, oz), "u": u, "rule": rule,
+                     "i": 0, "aim": 0, "cands": [], "next": None, "moves": 0,
+                     "pending": []}
+        print(f"[VEIN] step={self.step} 第一块矿 {cell} 规则={rule} u={u} "
+              f"已挖 {self.vein_mined}/{self.VEIN_NEED}", flush=True)
+        return True
+
+    def _vein_pending_or_done(self, observation, why):
+        """这段矿挖不下去 → 先改试本轮扫描到的其它矿；全都不行才回矿道。"""
+        v = self.vein
+        rest = list(v.get("pending") or [])
+        while rest:
+            slot, cell = rest.pop(0)
+            print(f"[VEIN] step={self.step} {why} → 改试此轮扫到的另一处 {cell}",
+                  flush=True)
+            if self._vein_begin(observation, cell, slot):
+                self.vein["pending"] = rest
+                return list(NOOP)
+        return self._vein_done(why)
+
+    def _vein_cands(self, observation, v):
+        """b 要核对的邻格（[我] 2026-11-12：**不挖天花板**）。
+
+        - 矿在上层（头层）→ 垂直那格就是天花板 → **不列入候选**（天花板上面可能是
+          沙砾，挖了会塌；生成参数估：那一格是沙砾约 1.16%）。
+        - 矿在下层（脚层）→ 垂直那格是地板 → 列入候选（地板下方先有坠落核验兜着）。
+        规则：第一块矿才可能是 SIDE（背面 + 垂直），之后一律 FRONT（左/右/背面 + 垂直）。
+        """
+        ox, oy, oz = v["target"]
+        y0 = int(math.floor(observation["position"][1]))
+        ux, uz = v["u"]
+        back = (ox + ux, oy, oz + uz)
+        left = (ox + uz, oy, oz - ux)
+        right = (ox - uz, oy, oz + ux)
+        if oy > y0:
+            # 上层矿：不要天花板
+            return [((back, "back"))] if v["rule"] == "SIDE" else \
+                [(left, "left"), (right, "right"), (back, "back")]
+        vert = (ox, oy - 1, oz)
+        if v["rule"] == "SIDE":
+            return [(back, "back"), (vert, "floor")]
+        return [(left, "left"), (right, "right"), (back, "back"), (vert, "floor")]
+
+    def vein_step(self, observation):
+        v = self.vein
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        if cur[0] is not None:
+            cur = (int(cur[0]), int(cur[1]), int(cur[2]))
+        px, py, pz = observation["position"]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        y0 = int(math.floor(py))          # 随时重算：挖了自己脚下那格之后人会掉一层
+
+        # ---- 1 · 坐标对准 → 破坏目标矿 ----
+        if v["stage"] == "MINE":
+            t = v["target"]
+            yb, pb = EnvPerception.aim_at(observation, *t)
+            if (yb != 0 or pb != 12) and v["aim"] < 12:
+                v["aim"] += 1
+                return self.aim(yb, pb)
+            v["aim"] = 0
+            if cur == t:
+                v["atk"] = v.get("atk", 0) + 1
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if not v.get("atk"):
+                print(f"[VEIN] step={self.step} 铁矿 {t} 对不准（准心={name}{cur}）",
+                      flush=True)
+                return self._vein_pending_or_done(observation, "对不准")
+            v["atk"] = 0
+            self.vein_mined += 1
+            print(f"[VEIN] step={self.step} 铁矿 {t} 已破"
+                  f"（本地已挖 {self.vein_mined}/{self.VEIN_NEED}）", flush=True)
+            if self.vein_mined >= self.VEIN_NEED:
+                return self._vein_done("凑够 3 块铁矿")
+            if v.get("post") == "UND":
+                # b 里的「地板铁矿」：破坏之后要核它下面那格是不是实心
+                v.pop("post", None)
+                v["stage"], v["aim"] = "UND", 0
+                return list(NOOP)
+            # [我] 2026-11-12：矿就在自己脚下时，直接破坏即可，
+            # 不需要再做 a（构建两格空），也不需要前移进空腔（人就在那一列上），
+            # 后面照常进 b；b 命中后直接在这里对准破坏。
+            tox, toy, toz = v["target"]
+            if (tox, toz) == (cx, cz) and toy == y0 - 1:
+                print(f"[VEIN] step={self.step} 脚下矿：不做两格空、不前移，直接进 b",
+                      flush=True)
+                v["skip_approach"] = True
+                v["cands"] = self._vein_cands(observation, v)
+                print(f"[VEIN] step={self.step} b：核对 {len(v['cands'])} 格 "
+                      f"{v['cands']}", flush=True)
+                v["stage"], v["i"], v["aim"] = "SCAN", 0, 0
+                return list(NOOP)
+            v["stage"], v["aim"] = "PARTNER", 0
+            return list(NOOP)
+
+        # ---- a · 破坏同列上/下剩下那格 → 两格高，和原矿道相接 ----
+        if v["stage"] == "PARTNER":
+            ox, oy, oz = v["target"]
+            p = (ox, oy - 1, oz) if oy == y0 + 1 else (ox, oy + 1, oz)
+            yb, pb = EnvPerception.aim_at(observation, *p)
+            if (yb != 0 or pb != 12) and v["aim"] < 12:
+                v["aim"] += 1
+                return self.aim(yb, pb)
+            v["aim"] = 0
+            if cur == p:
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            v["pair_low"] = min(oy, p[1])
+            print(f"[VEIN] step={self.step} a：同列另一格 {p} 已通 → 两格高", flush=True)
+            v["stage"], v["aim"] = "FALL", 0
+            return list(NOOP)
+
+        # ---- 2 · 验这两格下方有无坠落风险 ----
+        if v["stage"] == "FALL":
+            ox, oy, oz = v["target"]
+            low = v.get("pair_low", min(oy, y0))
+            f = (ox, low - 1, oz)
+            yb, pb = EnvPerception.aim_at(observation, *f)
+            if (yb != 0 or pb != 12) and v["aim"] < 12:
+                v["aim"] += 1
+                return self.aim(yb, pb)
+            v["aim"] = 0
+            if cur == f and name not in (None, "lava", "water") and name not in NO_HIT:
+                print(f"[VEIN] step={self.step} 两格柱下方 {name}{f} 实心 → 无坠落风险",
+                      flush=True)
+                v["cands"] = self._vein_cands(observation, v)
+                print(f"[VEIN] step={self.step} b：核对 {len(v['cands'])} 格 "
+                      f"{v['cands']}", flush=True)
+                v["stage"], v["i"] = "SCAN", 0
+                return list(NOOP)
+            print(f"[VEIN] step={self.step} 下方核验失败（准心={name}{cur} 期望={f}）",
+                  flush=True)
+            return self._vein_pending_or_done(observation, "有坠落风险，这一段停手")
+
+        # ---- b.1 · 地板铁矿挖掉后：核它正下方一格是不是实心 ----
+        if v["stage"] == "UND":
+            ox, oy, oz = v["target"]
+            b1 = (ox, oy - 1, oz)
+            yb, pb = EnvPerception.aim_at(observation, *b1)
+            if (yb != 0 or pb != 12) and v["aim"] < 12:
+                v["aim"] += 1
+                return self.aim(yb, pb)
+            v["aim"] = 0
+            if cur == b1 and name not in (None, "lava", "water") and name not in NO_HIT:
+                print(f"[VEIN] step={self.step} 地板铁矿下方 {name}{b1} 实心 → 进 ⑤",
+                      flush=True)
+                if (cx, cz) == (ox, oz):
+                    v["skip_approach"] = True
+                    v["cands"] = self._vein_cands(observation, v)
+                    print(f"[VEIN] step={self.step} b：核对 {len(v['cands'])} 格 "
+                          f"{v['cands']}", flush=True)
+                    v["stage"], v["i"] = "SCAN", 0
+                    return list(NOOP)
+                v["next"] = v["target"]
+                v["stage"], v["aim"], v["moves"], v["ctr"] = "APPROACH", 0, 0, 0
+                return list(NOOP)
+            print(f"[VEIN] step={self.step} 地板铁矿下方核验失败"
+                  f"（准心={name}{cur} 期望={b1}）", flush=True)
+            return self._vein_pending_or_done(observation, "地板下方是空的，停手")
+
+        # ---- b · 逐格核对新露出的邻格 ----
+        if v["stage"] == "SCAN":
+            while v["i"] < len(v["cands"]):
+                c, kind = v["cands"][v["i"]]
+                yb, pb = EnvPerception.aim_at(observation, *c)
+                if (yb != 0 or pb != 12) and v["aim"] < 8:
+                    v["aim"] += 1
+                    return self.aim(yb, pb)
+                v["aim"] = 0
+                if cur == c and name == "iron_ore":
+                    # [我] 2026-11-12：第一块是「脚下矿」时不做前移，
+                    # 人就在这一列上，直接对准破坏即可。
+                    ox, oy, oz = v["target"]
+                    nx, ny, nz = c
+                    dxz = nx - ox, nz - oz
+                    if dxz[0]:
+                        u = (1 if dxz[0] > 0 else -1, 0)
+                    elif dxz[1]:
+                        u = (0, 1 if dxz[1] > 0 else -1)
+                    else:
+                        u = tuple(self.tun_hdir)
+                    if kind == "floor":
+                        # 地板铁矿：先破坏之，再核它下面那一格（UND 阶段）
+                        v["target"], v["u"], v["rule"] = c, u, "FRONT"
+                        v["post"] = "UND"
+                        v["stage"], v["aim"], v["moves"] = "MINE", 0, 0
+                        print(f"[VEIN] step={self.step} b 命中地板铁矿 {c}"
+                              f" → 先破坏，再核它下方", flush=True)
+                        return list(NOOP)
+                    if v.get("skip_approach"):
+                        v.pop("skip_approach", None)
+                        v["target"], v["u"], v["rule"] = c, u, "FRONT"
+                        v["stage"], v["aim"], v["moves"] = "MINE", 0, 0
+                        print(f"[VEIN] step={self.step} b 命中铁矿 {c}"
+                              f" → 脚下矿后续：不前移，直接对准破坏", flush=True)
+                        return list(NOOP)
+                    print(f"[VEIN] step={self.step} b 命中铁矿 {c} → 前移后破坏", flush=True)
+                    v["next"] = c
+                    v["stage"], v["aim"], v["moves"], v["ctr"] = "APPROACH", 0, 0, 0
+                    return list(NOOP)
+                v["i"] += 1
+                return list(NOOP)
+            return self._vein_pending_or_done(observation, "邻格核完，这窝没更多矿")
+
+        # ---- 3 · 前移到刚挖出的空腔中央，对准并破坏找到的那块 ----
+        if v["stage"] == "APPROACH":
+            ox, oy, oz = v["target"]
+            if (cx, cz) != (ox, oz):
+                act = self._tun_face(observation, self._tun_yaw_of(v["u"]), 0.0)
+                if act is not None:
+                    return act
+                v["moves"] += 1
+                if v["moves"] > 80:
+                    return self._vein_pending_or_done(observation, "前移超时")
+                return list(FORWARD)
+            # 已经在空腔这一列里了：最多再横向微调 12 步，不收敛就直接干活
+            if v.get("ctr", 0) < 12:
+                move = self._tun_center_move(observation, ox + 0.5, oz + 0.5)
+                if move is not None:
+                    v["ctr"] = v.get("ctr", 0) + 1
+                    return move
+            nx, ny, nz = v["next"]
+            dx, dz = nx - ox, nz - oz
+            if dx:
+                u = (1 if dx > 0 else -1, 0)
+            elif dz:
+                u = (0, 1 if dz > 0 else -1)
+            else:
+                u = tuple(self.tun_hdir)
+            v["target"], v["u"], v["rule"] = (nx, ny, nz), u, "FRONT"
+            v["stage"], v["aim"], v["moves"] = "MINE", 0, 0
+            print(f"[VEIN] step={self.step} 已进空腔 ({ox},{oz}) 中心 → 下一块 {v['target']}"
+                  f" u={u}（后续一律正面规则）", flush=True)
+            return list(NOOP)
+
+        return self._vein_done("状态异常")
 
     def tunnel(self, observation):
         """平视 → 挖前方上格 A → 挖 A 下方 B → 验 B 下方 C 是否实心 →
