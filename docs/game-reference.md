@@ -449,3 +449,47 @@ docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap
 - 挖脚底后坠亡 ≈ **0.92%**（需竖直连续空腔 ≥23 格；峡谷贡献 0.87、普通洞穴 0.06）。峡谷：每区块 1% 起步、长 85~127、宽 <15、深可达 62、起始 Y 10~72。
 - 挖掉方块后**掉落物要走到掉落点才入包**（`world-jnvnp8r2` 步 4709~4717）。
 
+---
+
+## 19 · 熔炼 / 放置 / 燃料（2026-11-17 源码 + 实测裁定）
+
+### 19.1 熔炼语义（源码）
+- 动作 `[5]=4, [6]=239` → 环境派发 `smeltNearby`，实现在 `CraftingHelper.attemptSmelting`。
+- **瞬时完成**，源码注释：*"returns instantly… disregarding cooking times"*。
+- 门槛：头部到熔炉方块中心 ≤5 格且在视野（水平 ±35°、垂直 ±21.9°）；原料在背包；燃料总燃烧时间 ≥ **200 tick**。
+- 扣料：原料 1 个 + 燃料按 tick（吃整块、余额进 `fuelCaches` 缓存带到下一次）；产物直接进背包。
+
+### 19.2 燃烧值（tick/块）
+| 物品 | tick | 物品 | tick |
+|---|---|---|---|
+| 木板 | 300 | 木镐 | 200 |
+| 木棍 | 100 | 工作台 | 300 |
+| 原木 | 300 | 煤 | 1600 |
+
+- 消耗顺序 = **背包格号从小到大**，不可燃物跳过（`burnInventory`）。
+- 实测：`world-fqbqv4hf` 步 4413~4418，3 次熔炼只烧掉 2 块木板，木镐/木棍/原木未动。
+
+### 19.3 木炭的物品名是 `coal`
+- 熔炼配方表（`mc.all_data['smeltingRecipes']`，51 条）含 `log→coal`、`log2→coal`、`coal_ore→coal`。
+- 244 项 `craft_smelt_items` 里**没有** `charcoal`；要烧木炭就发 `craft[227]`（coal）。
+
+### 19.4 放置（源码）
+- 客户端 `PlaceCommandsImplementation.onExecute`：`pos = 命中格 + 命中面法线`；
+  放行条件 `bb == null || world.checkNoEntityCollision(bb.offset(pos), null)`。
+- 服务端 `PlaceMessageHandler`：直接 `world.setBlockState(pos, blockType)`，**不校验支撑/朝向**。
+- 推论：
+  - 熔炉/工作台有碰撞盒 → 目标格有**任何实体（含掉落物）**就放不下 → 先捡再放。
+  - **火把无碰撞盒** → 可以放进玩家自己站的格子。
+
+### 19.5 `equip` 的落点
+- `EquipCommandsImplementation`：找背包里**第一堆**该物品，与**当前选中的手持格**互换。
+- 实测 8 局共 36500 步：`equipped` 恒为 **0 号格**（动作表里没有"切换选中格"，故不变）。
+
+### 19.6 石镐耐久
+- `max_durability = 131`，每挖一格扣 1。实测 `world-jw826ias` 一局到铁镐耗 **130 点**（131→1）。
+
+### 19.7 终局条件
+- 拿到 `iron_pickaxe` 即本局结束：评测 `pdf_scoring.complete_step` 抛 `ValueError: episode already finished`。
+- 因此火把支线必须**在合铁镐之前**完成。
+
+> §13 修正一条：PAIR 的支撑关系是「**挖掉任意一列不会掉，两列都挖空才落一层**」；一旦中途离开交界（合成/放台/脱困/被推），人落进 1 格宽井、横向被夹住，对齐残差会恒停在 ±0.30（实测 `world-1by27ina` 223 次、`world-zanyfzmp` 643 次）。

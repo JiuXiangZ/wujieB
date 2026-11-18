@@ -99,11 +99,12 @@ EXTEND_MAX = 2
 # ============ v3.0 · 木制合成 ============
 # 决策频率：token 不计分、也不计环境步，所以「多问模型」在效率分上是免费的；
 # 这里把复核周期从 30 步压到 8 步，用 token 换成功率。
-NEED_LOGS = 4                 # 木制全套 + 备一张带到矿井的工作台 = 4 个原木
+NEED_LOGS = 5                 # 木制全套 + 备一张带到矿井的工作台 = 4 个原木
 CRAFT_INDEX = {               # 官方 action_items.json 的 craft_smelt_items 编号
     "planks": 29, "stick": 41, "crafting_table": 7,
     "wooden_pickaxe": 219, "stone_pickaxe": 207,
-    "furnace": 119, "iron_ingot": 239,
+    "furnace": 119, "iron_ingot": 239, "iron_pickaxe": 146,
+    "coal": 227, "torch": 48,
 }
 CRAFT_COOLDOWN = 3            # 发一次合成后等几步再读背包
 PLACE_COOLDOWN = 3            # 放置工作台后等几步再看 nearby_tools
@@ -120,7 +121,9 @@ STALL_MAX = 40                # 看门狗：连续多少步「动作一样 + 位
 
 # ============ 下挖参数 ============
 DIG_MAX = 500                 # 下挖步数上限，防止无限挖
-STONE_NEED = 3                # 石镐：3 圆石
+STONE_NEED = 3                # 单把石镐：3 圆石
+STONE_PICKS_WANTED = 2       # [我] 2026-11-17：带两把石镐下矿（一局要挖 ~130 格）
+STICKS_WANTED = 12           # [我] 2026-11-17：木棍合 3 次（12 根）再下矿
 FURNACE_NEED = 8              # 熔炉：8 圆石
 
 # ---------- 第三种下矿法 · PAIR（两格交界下挖法，用户方案 2026-11-11）----------
@@ -483,6 +486,19 @@ class Agent:
         self.craft_wait = 0         # 合成/放置后的冷却步数
         self.craft_tries = 0        # 同一目标连续尝试次数
         self.placed_table = False   # 是否已有可用的工作台
+        # ---- ⑦ 矿脉收尾（整局级，不能被「隧道重启」清掉）----
+        self.vein_last_ore = None   # 最后打掉的那块矿（收尾时熔炉的目标格）
+        self.vein_cap_failed = False  # 收尾放熔炉失败过一次就不再反复重试
+        self.furnace_ready = False  # 熔炉已放好 → 不再挖矿（等熔炼模块接手）
+        # ---- ⑧ 熔炼收尾（整局级）----
+        self.furnace_pos = None     # 已放置熔炉的方块坐标（熔炼的视野锚点）
+        self.smelt_stage = None     # None / AIM / BURN / VERIFY / BREAK / TABLE / PICK / DONE
+        self.smelt_ok = 0           # 已确认入包的铁锭数
+        self.smelt_try = 0          # 对准/重试计数
+        self.smelt_pending = False  # 已发一次熔炼动作，下一步核对
+        self.table_at = None        # 熔炉原位（放工作台的目标格）
+        self.torch_stage = None     # 火把支线：None / CRAFT / VERIFY / PLACE / EQUIP
+        self.pair_cycle_done = False  # PAIR 是否刚跑完一整轮（人还在两格中央）
         self.tables_made = 0        # 已合成过几张工作台（用于备第二张）
         self.place_pending = False  # 已发放置动作，下一步核对是否真的放下去
         self.tables_before = 0      # 放置前背包里工作台的数量
@@ -639,7 +655,7 @@ class Agent:
             self.attack, self.reaim = 0, 0
             return list(self.turn(2))
         # v3.3：迷你规划层。挖矿类阶段自己管自己的退出，其余阶段每步都由背包重新决定。
-        if self.phase not in ("DIG", "PAIR", "TABLE", "IRON", "TUNNEL"):
+        if self.phase not in ("DIG", "PAIR", "TABLE", "IRON", "TUNNEL", "SMELT"):
             auto = self.auto_phase(observation)
             if auto is not None and auto != self.phase:
                 print(f"[NAV] step={self.step} 规划 → {auto}", flush=True)
@@ -727,6 +743,7 @@ class Agent:
                    "DIG": self.dig_alt, "WIDEN": self.widen,
                    "PAIR": self.dig_pair, "TABLE": self.table_task,
                    "TUNNEL": self.tunnel_v2, "IRON": self.iron_wait,
+                   "SMELT": self.smelt_task,
                    "ESCAPE": self.escape_ask}[self.phase]
         # 硬约束：任何阶段内部异常都不能打死整局（框架不接 act 的异常）。
         # 出错就记下来、退回 S0、发 NOOP 继续跑。
@@ -1549,8 +1566,9 @@ class Agent:
         """还差多少圆石：石镐 3 + 熔炉 8，已有则不重复计。"""
         inv = self.inv_counts(observation)
         need = 0
-        if inv.get("stone_pickaxe", 0) < 1:
-            need += STONE_NEED
+        picks = inv.get("stone_pickaxe", 0)
+        if picks < STONE_PICKS_WANTED:          # 两把石镐（耐久不够一把用完整局）
+            need += STONE_NEED * (STONE_PICKS_WANTED - picks)
         if inv.get("furnace", 0) < 1:
             need += FURNACE_NEED
         return need
@@ -1700,6 +1718,23 @@ class Agent:
         if self.vein is not None:
             return self.vein_step(observation)
 
+        # ⑨ 火把支线（[我] 2026-11-17 定）：矿道里一挖到煤，就插一段
+        #   合成 1 次火把 → 在脚下放一根 → 切回石镐，然后继续原来的流程。
+        #   （铁镐一到手本局就结束，所以火把必须在铁镐之前做完）
+        if self.torch_stage != "DONE":
+            act = self.torch_task(observation)
+            if act is not None:
+                return act
+
+        # 背包已经实得够数（掉落物后到也算）→ 立刻收尾放熔炉（[我] 2026-11-17）。
+        # 只在最后那块矿就在身边时接，走远了就先继续掘进（下次路过再收）。
+        if self._vein_cap_ready(observation):
+            ox, oy, oz = self.vein_last_ore
+            if (abs(ox + 0.5 - px) <= 5.0 and abs(oy - py) <= 4.0
+                    and abs(oz + 0.5 - pz) <= 5.0):
+                self._vein_enter_cap(observation, self.vein_last_ore)
+                return list(NOOP)
+
         # ---- 0 · 回平视 ----
         if self.tun_v2_stage == "RESTORE_TUN":
             # 矿脉阶段结束后：先把朝向复位到矿道方向、俯仰回平视
@@ -1727,12 +1762,16 @@ class Agent:
                        if n == "iron_ore" and c[0] is not None]
                 ore.sort(key=lambda item: (item[0], item[1]))
                 if ore:
-                    pri, _i, slot, cell = ore[0]
-                    if self.vein_mined >= self.VEIN_NEED:
-                        print(f"[TUN2] step={self.step} 已挖够 {self.vein_mined} 块铁矿"
-                              f" → 不再挖矿，继续掘进", flush=True)
+                    # 熔炉已经放好 → 不再挖矿（交给熔炼模块）
+                    if self.furnace_ready:
                         self.tun_v2_stage = "AIM_U"
                         return list(NOOP)
+                    # [我] 2026-11-17：判据是「背包实得够数」。够了就不再挖新矿，
+                    # 直接拿最后打掉的那块矿去收尾（放熔炉）。
+                    if self._vein_cap_ready(observation):
+                        self._vein_enter_cap(observation, self.vein_last_ore)
+                        return list(NOOP)
+                    pri, _i, slot, cell = ore[0]
                     rest = [(s, c) for _p, _j, s, c in ore[1:]]
                     print(f"[TUN2] step={self.step} 扫描发现铁矿 {cell}（扫描位 {slot}，"
                           f"{'次优先：头顶/脚下' if pri else '优先：侧/前'}），"
@@ -1978,6 +2017,8 @@ class Agent:
     def _vein_init(self):
         self.vein = None
         self.vein_mined = 0
+        # 注意：vein_last_ore / vein_cap_failed / furnace_ready 是整局级的，
+        # 放在 reset() 里，隧道重启时不清零（[我] 2026-11-17）
 
     def _vein_done(self, why):
         """一段矿脉结束：先复位朝向 + 平视，再回矿道（[我] 2026-11-12）。"""
@@ -2062,6 +2103,12 @@ class Agent:
 
     def vein_step(self, observation):
         v = self.vein
+        # ---- 0 · 收尾判据：背包实得 iron_ore ≥ VEIN_NEED → 立刻停挖，转「放熔炉」----
+        if v.get("cap"):
+            return self._vein_cap_step(observation, v)
+        if self._vein_cap_ready(observation):
+            self._vein_enter_cap(observation, self.vein_last_ore)
+            return list(NOOP)
         hit = observation.get("crosshair_hit") or {}
         name = hit.get("block_name")
         cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
@@ -2089,10 +2136,12 @@ class Agent:
                 return self._vein_pending_or_done(observation, "对不准")
             v["atk"] = 0
             self.vein_mined += 1
-            print(f"[VEIN] step={self.step} 铁矿 {t} 已破"
-                  f"（本地已挖 {self.vein_mined}/{self.VEIN_NEED}）", flush=True)
-            if self.vein_mined >= self.VEIN_NEED:
-                return self._vein_done("凑够 3 块铁矿")
+            # [我] 2026-11-17：判据改成「背包实得 3 块」，本地计数只做日志；
+            # 这块矿的坐标记下来，收尾时就是熔炉要放的那一格。
+            self.vein_last_ore = t
+            print(f"[VEIN] step={self.step} 铁矿 {t} 已破（本地已挖 {self.vein_mined} 块，"
+                  f"背包 {self.inv_counts(observation).get('iron_ore', 0)}/{self.VEIN_NEED}）",
+                  flush=True)
             if v.get("post") == "UND":
                 # b 里的「地板铁矿」：破坏之后要核它下面那格是不是实心
                 v.pop("post", None)
@@ -2107,9 +2156,8 @@ class Agent:
                       flush=True)
                 v["skip_approach"] = True
                 v["cands"] = self._vein_cands(observation, v)
-                print(f"[VEIN] step={self.step} b：核对 {len(v['cands'])} 格 "
-                      f"{v['cands']}", flush=True)
-                v["stage"], v["i"], v["aim"] = "SCAN", 0, 0
+                # [我] 2026-11-17：脚下矿也先走进空腔（把中心挪到自己这一列）捡掉落物
+                v["stage"], v["moves"], v["ctr"], v["aim"] = "COLLECT", 0, 0, 0
                 return list(NOOP)
             v["stage"], v["aim"] = "PARTNER", 0
             return list(NOOP)
@@ -2126,6 +2174,7 @@ class Agent:
             if cur == p:
                 return [0, 0, 0, 12, 12, 3, 0, 0]
             v["pair_low"] = min(oy, p[1])
+            self.cavity_other = tuple(p)      # 两格空腔的另一格（放工作台用）
             print(f"[VEIN] step={self.step} a：同列另一格 {p} 已通 → 两格高", flush=True)
             v["stage"], v["aim"] = "FALL", 0
             return list(NOOP)
@@ -2144,9 +2193,9 @@ class Agent:
                 print(f"[VEIN] step={self.step} 两格柱下方 {name}{f} 实心 → 无坠落风险",
                       flush=True)
                 v["cands"] = self._vein_cands(observation, v)
-                print(f"[VEIN] step={self.step} b：核对 {len(v['cands'])} 格 "
-                      f"{v['cands']}", flush=True)
-                v["stage"], v["i"] = "SCAN", 0
+                # [我] 2026-11-17：捡东西属于矿脉阶段 —— 空腔建好且坠亡核验通过后，
+                # 先走进空腔把掉落物捡了，再看背包够不够，够了才收尾放熔炉。
+                v["stage"], v["moves"], v["ctr"] = "COLLECT", 0, 0
                 return list(NOOP)
             print(f"[VEIN] step={self.step} 下方核验失败（准心={name}{cur} 期望={f}）",
                   flush=True)
@@ -2177,6 +2226,51 @@ class Agent:
             print(f"[VEIN] step={self.step} 地板铁矿下方核验失败"
                   f"（准心={name}{cur} 期望={b1}）", flush=True)
             return self._vein_pending_or_done(observation, "地板下方是空的，停手")
+
+        # ---- 4 · 走进刚挖出的空腔把掉落物捡了（[我] 2026-11-17）----
+        # 挖掉的矿不会自动进背包，必须人走到掉落点才捡得到（实测 world-jnvnp8r2
+        # 步 4709~4717）。捡不到 = 坠落核验没过，那条路已经直接回矿道了。
+        if v["stage"] == "COLLECT":
+            ox, oy, oz = v["target"]
+            # [我] 2026-11-17：不能只沿 u 前进 —— 人在空腔「后面/侧面」时就永远走不到。
+            # 改成直接朝空腔列的中心按世界正交轴平移（跟当前朝向无关），任意方向都走得进。
+            if v["moves"] < 40:
+                dx = ox + 0.5 - px
+                dz = oz + 0.5 - pz
+                if abs(dx) > 0.12 or abs(dz) > 0.12:
+                    # 锁定一根轴走到位再换另一根：每步重新挑轴会在两轴之间来回抖，
+                    # 实测真机 40 步也挪不进一格（world-2_hzg8ao 步 4655~4696）。
+                    ax = v.get("walk_axis")
+                    if ax is None:
+                        ax = 0 if abs(dx) >= abs(dz) else 1
+                        v["walk_axis"] = ax
+                    gap = (px - (ox + 0.5)) if ax == 0 else (pz - (oz + 0.5))
+                    if abs(gap) <= 0.12:
+                        ax = 1 - ax
+                        v["walk_axis"] = ax
+                        gap = (px - (ox + 0.5)) if ax == 0 else (pz - (oz + 0.5))
+                    move = self.pair_strafe(observation, ax, gap)
+                    v["moves"] += 1
+                    lp = v.get("last_pos")
+                    if lp is not None and abs(px - lp[0]) + abs(pz - lp[1]) <= 0.15:
+                        v["stall"] = v.get("stall", 0) + 1
+                    else:
+                        v["stall"] = 0
+                    v["last_pos"] = (px, pz)
+                    # 跳跃必须有冷却：连续起跳会一直滞空，空中横移只有 0.03~0.05/步。
+                    if v["stall"] >= 6 and self.step - v.get("last_jump", -99) >= 12:
+                        v["last_jump"] = self.step
+                        v["stall"] = 0
+                        return [move[0], move[1], 1, 12, 12, 0, 0, 0]
+                    return move
+            else:
+                print(f"[VEIN] step={self.step} 走不进空腔 ({ox},{oz})（{v['moves']} 步）"
+                      f" → 直接核对邻格", flush=True)
+            print(f"[VEIN] step={self.step} 已进空腔 ({ox},{oz}) 中心，背包 "
+                  f"{self.inv_counts(observation).get('iron_ore', 0)}/{self.VEIN_NEED}"
+                  f" → 核对 {len(v['cands'])} 格 {v['cands']}", flush=True)
+            v["stage"], v["i"] = "SCAN", 0
+            return list(NOOP)
 
         # ---- b · 逐格核对新露出的邻格 ----
         if v["stage"] == "SCAN":
@@ -2254,6 +2348,300 @@ class Agent:
             return list(NOOP)
 
         return self._vein_done("状态异常")
+
+    # ---------- ⑦-收尾：背包实得够数 → 停挖 → 在矿格放熔炉（[我] 2026-11-17）----------
+    def _vein_cap_ready(self, observation):
+        """收尾判据只看背包：实得 iron_ore ≥ VEIN_NEED。
+
+        [我] 2026-11-17 明确：不要求「连续挖到 3 块」，背包到 3 块就行；
+        背包到 3 块时，就把「最后打掉的那块矿」当成第三块，后面的逻辑完全一样。
+        """
+        if self.vein_cap_failed or self.furnace_ready or self.vein_last_ore is None:
+            return False
+        return self.inv_counts(observation).get("iron_ore", 0) >= self.VEIN_NEED
+
+    def _vein_enter_cap(self, observation, cell):
+        """建收尾状态：目标格 = 最后打掉的那块矿的坐标（熔炉放这里）。"""
+        px, _, pz = observation["position"]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        ox, oy, oz = cell
+        dx, dz = ox - cx, oz - cz
+        if dx == 0 and dz == 0:
+            u = tuple(self.tun_hdir)
+        elif abs(dx) >= abs(dz):
+            u = (1 if dx > 0 else -1, 0)
+        else:
+            u = (0, 1 if dz > 0 else -1)
+        n_ore = self.inv_counts(observation).get("iron_ore", 0)
+        self.vein = {"stage": "CAP", "cap_cell": tuple(cell), "u": tuple(u),
+                     "rule": "FRONT", "target": tuple(cell), "i": 0, "aim": 0,
+                     "cands": [], "next": None, "moves": 0, "pending": [],
+                     "cap": True, "face_i": 0, "place_pending": False,
+                     "back": 0, "ctr": 0}
+        print(f"[VEIN] step={self.step} 背包实得 {n_ore} 块铁矿石 → 停挖收尾："
+              f"在矿格 {cell} 放熔炉", flush=True)
+        return True
+
+    def _furnace_faces(self, v, y0):
+        """熔炉要落进矿格，只能瞄「相邻实心块的某个面」（[我] 2026-11-17 定）。
+
+        - 侧面：背面（沿进入方向再远一格）/ 左 / 右 —— 先试侧面；
+        - 矿格在下层（脚层或更低）→ 补「正下方地面」的顶面；
+        - 矿格在上层（头层）→ 补「正上方天花板」的底面。
+        """
+        ox, oy, oz = v["cap_cell"]
+        ux, uz = v["u"]
+        faces = [(ox + ux, oy, oz + uz),      # 背面
+                 (ox + uz, oy, oz - ux),      # 左
+                 (ox - uz, oy, oz + ux)]      # 右
+        if oy > y0:
+            faces.append((ox, oy + 1, oz))    # 上层矿 → 天花板底面
+        else:
+            faces.append((ox, oy - 1, oz))    # 下层矿 → 地面顶面
+        return faces
+
+    def _vein_cap_step(self, observation, v):
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        cur = (int(cur[0]), int(cur[1]), int(cur[2])) if cur[0] is not None \
+            else (None, None, None)
+        px, py, pz = observation["position"]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        y0 = int(math.floor(py))
+        t = v["cap_cell"]
+
+        # ---- 放置是否生效：一律看「熔炉从背包消失」----
+        if v.get("place_pending"):
+            v["place_pending"] = False
+            if self.slot_of(observation, "furnace") is None:
+                print(f"[VEIN] step={self.step} 熔炉已放下（背包已无熔炉）→ 核对落点",
+                      flush=True)
+                v["stage"], v["aim"] = "CAP_VERIFY", 0
+                return list(NOOP)
+            v["face_i"] += 1
+            v["aim"] = 0
+            print(f"[VEIN] step={self.step} 放置没生效（熔炉还在背包）→ 换下一个面",
+                  flush=True)
+
+        # ---- 1 · 收尾站位：先进矿格把掉落物捡了 → 退到 (目标列 − u) → 再放 ----
+        # [我] 2026-11-17：掉落物是实体，留在目标格里会让熔炉放不下去
+        # （客户端 checkNoEntityCollision 挡住），所以必须先走进去捡、再退出来。
+        if v["stage"] == "CAP":
+            tx, tz = t[0], t[2]
+            ux, uz = v["u"]
+            # ① 走进矿格那一列，把掉落物吃掉
+            if not v.get("picked"):
+                if (cx, cz) == (tx, tz):
+                    v["picked"] = True
+                    print(f"[VEIN] step={self.step} 已进矿格 ({tx},{tz}) 捡掉落物"
+                          f"（背包铁矿 {self.inv_counts(observation).get('iron_ore', 0)}）",
+                          flush=True)
+                elif v.get("pick_n", 0) < 40:
+                    v["pick_n"] = v.get("pick_n", 0) + 1
+                    act = self._walk_to_xz(observation, tx + 0.5, tz + 0.5)
+                    if act is not None:
+                        return act
+                    v["picked"] = True
+                else:
+                    print(f"[VEIN] step={self.step} 走不进矿格 → 直接退出来放", flush=True)
+                    v["picked"] = True
+            # ② 退到 (目标列 − u) 那一列的中心：站位规范化
+            wx, wz = tx - ux, tz - uz
+            if (cx, cz) != (wx, wz):
+                if v["back"] < 40:
+                    v["back"] += 1
+                    act = self._walk_to_xz(observation, wx + 0.5, wz + 0.5)
+                    if act is not None:
+                        if v["back"] % 6 == 0:
+                            print(f"[VEIN] step={self.step} 退到规范站位 "
+                                  f"({wx},{wz}) 第 {v['back']} 步", flush=True)
+                            return [act[0], act[1], 1, act[3], act[4], 0, 0, 0]
+                        return act
+                print(f"[VEIN] step={self.step} 站位规范化：人在 ({cx},{cz})、"
+                      f"目标格 ({tx},{tz})、u={v['u']} → 放熔炉", flush=True)
+            self.pair_cycle_done = self.pair_cycle_done if False else self.pair_cycle_done
+            v["stage"], v["aim"] = "CAP_PLACE", 0
+            return list(NOOP)
+
+        # ---- 1b · 兜底：退不出空腔 → 居中 + 平视 + 破坏正前方那一格 → 熔炉放进那格 ----
+        # （[我] 2026-11-17 定的方案：不依赖「跳得出去」这个前提）
+        if v["stage"] == "CAP_NICHE":
+            return self._vein_cap_niche(observation, v, cur, name, cx, cz)
+
+        # ---- 2 · 逐个面试着把熔炉放进矿格 ----
+        if v["stage"] == "CAP_PLACE":
+            slot = self.slot_of(observation, "furnace")
+            if slot is None:
+                self.vein_cap_failed = True
+                return self._vein_done("背包里没有熔炉，无法放置")
+            # [我] 2026-11-17：改用落点算法 —— 由「人→目标格」方向定面序，
+            # 且必须算准「命中格 + 法线 == 目标格」才发动作（不再固定面序瞎赌）
+            faces = [f for f, _n in self.place_face_order(observation, t)]
+            while v["face_i"] < len(faces):
+                f = faces[v["face_i"]]
+                yb, pb = EnvPerception.aim_at(observation, *f)
+                if (yb != 0 or pb != 12) and v["aim"] < 10:
+                    v["aim"] += 1
+                    return self.aim(yb, pb)
+                v["aim"] = 0
+                if cur != f or name in NOT_PLACE_ON or name in (None, "lava", "water"):
+                    print(f"[VEIN] step={self.step} 面 {f} 不可用（准心={name}{cur}）"
+                          f" → 换下一个面", flush=True)
+                    v["face_i"] += 1
+                    continue
+                nrm = self.hit_face_normal(observation, f)
+                land = None if nrm is None else (f[0] + nrm[0], f[1] + nrm[1],
+                                                 f[2] + nrm[2])
+                if land != t:
+                    print(f"[VEIN] step={self.step} 面 {f}（法线 {nrm}）落点 {land} "
+                          f"≠ 目标 {t} → 换下一个面", flush=True)
+                    v["face_i"] += 1
+                    continue
+                v["place_pending"] = True
+                print(f"[VEIN] step={self.step} 落点算法确认：瞄 {name}{f}（法线 {nrm}）"
+                      f" → 熔炉必落 {t}", flush=True)
+                return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+            print(f"[VEIN] step={self.step} 侧面/垂直面都放不下熔炉 → 记录后回矿道",
+                  flush=True)
+            self.vein_cap_failed = True       # 本局不再反复重试收尾
+            return self._vein_done("熔炉放不下")
+
+        # ---- 3 · 核对熔炉是不是真的落在矿格 ----
+        t = v.get("verify_cell") or t
+        yb, pb = EnvPerception.aim_at(observation, *t)
+        if (yb != 0 or pb != 12) and v["aim"] < 8:
+            v["aim"] += 1
+            return self.aim(yb, pb)
+        v["aim"] = 0
+        ok = (cur == t and name == "furnace")
+        print(f"[VEIN] step={self.step} 熔炉落点核对：准心={name}{cur} 期望={t} → "
+              f"{'就在矿格' if ok else '不在矿格（放到了相邻格）'}", flush=True)
+        self.furnace_ready = True     # 放好了就不再挖矿，等熔炼模块接手
+        self.furnace_pos = tuple(t)   # 熔炼阶段要用它的坐标瞄准
+        # [我] 2026-11-17：熔炉放好就**当场**开熔炼，别再让隧道把人带走
+        # （上一局就是隧道继续挖了 2370 步，人到 26.7 格外，准心打不到熔炉）。
+        self.vein = None
+        self.tun_v2_stage = None
+        self.smelt_stage, self.smelt_ok = "AIM", 0
+        self.smelt_try, self.smelt_pending, self.smelt_steps = 0, False, 0
+        self.phase = "SMELT"
+        print(f"[VEIN] step={self.step} 熔炉已放置 → 立即转熔炼（原地不动）", flush=True)
+        return list(NOOP)
+
+    def _vein_cap_niche(self, observation, v, cur, name, cx, cz):
+        """退不出空腔时的兜底（[我] 2026-11-17 定的方案）：
+
+        身体在空腔里**居中** → **平视**朝原路方向 → **破坏正前方那一格** →
+        把熔炉**放进刚挖出来的那一格** → 核对。不依赖「跳得出去」这个前提。
+        """
+        ox, oy, oz = v["cap_cell"]
+        ux, uz = v["u"]
+        out_yaw = self._tun_yaw_of((-ux, -uz))
+
+        # 放置是否生效：仍然看「熔炉从背包消失」
+        if v.get("place_pending"):
+            v["place_pending"] = False
+            if self.slot_of(observation, "furnace") is None:
+                print(f"[VEIN] step={self.step} 兜底：熔炉已放下（背包已无熔炉）→ 核对落点",
+                      flush=True)
+                v["stage"], v["aim"] = "CAP_VERIFY", 0
+                return list(NOOP)
+            print(f"[VEIN] step={self.step} 兜底：放置没生效 → 换下一个面", flush=True)
+            v["n_face_i"] = v.get("n_face_i", 0) + 1
+            v["aim"] = 0
+
+        # ① 居中
+        if v["ctr"] < 12:
+            move = self._tun_center_move(observation, ox + 0.5, oz + 0.5)
+            if move is not None:
+                v["ctr"] += 1
+                return move
+        # ② 摆正朝向 + 平视
+        act = self._tun_face(observation, out_yaw, 0.0)
+        if act is not None:
+            return act
+        # ③ 破坏正前方那一格（用准心实测的坐标，不按位次猜）
+        n = v.get("niche")
+        if n is None:
+            if cur[0] is None or name in (None, "lava", "water", "bedrock"):
+                print(f"[VEIN] step={self.step} 兜底：正前方没有可破坏的方块"
+                      f"（准心={name}{cur}）→ 改回常规放置", flush=True)
+                v["stage"], v["aim"] = "CAP_PLACE", 0
+                return list(NOOP)
+            v["niche"], n = cur, cur
+            print(f"[VEIN] step={self.step} 兜底：正前方那一格 = {name}{n} → 破坏它",
+                  flush=True)
+        if cur == n:
+            v["n_mine"] += 1
+            if v["n_mine"] > 120:
+                print(f"[VEIN] step={self.step} 兜底：这一格打不掉 → 改回常规放置",
+                      flush=True)
+                v["stage"], v["aim"] = "CAP_PLACE", 0
+                return list(NOOP)
+            return [0, 0, 0, 12, 12, 3, 0, 0]
+        print(f"[VEIN] step={self.step} 兜底：{n} 已破 → 把熔炉放进这一格", flush=True)
+        v["verify_cell"] = n
+
+        # ④ 放置：瞄相邻实心块的面，让熔炉落进 n（再远一格 / 下方 / 上方）
+        slot = self.slot_of(observation, "furnace")
+        if slot is None:
+            self.vein_cap_failed = True
+            return self._vein_done("背包里没有熔炉，无法放置")
+        # ④ 放置：统一走落点算法（由「人→目标格」定面序 + 法线校验落点）
+        faces = [f for f, _nn in self.place_face_order(observation, n)]
+        i = v.get("n_face_i", 0)
+        while i < len(faces):
+            f = faces[i]
+            yb, pb = EnvPerception.aim_at(observation, *f)
+            if (yb != 0 or pb != 12) and v["aim"] < 10:
+                v["aim"] += 1
+                return self.aim(yb, pb)
+            v["aim"] = 0
+            if cur != f or name in NOT_PLACE_ON or name in (None, "lava", "water"):
+                print(f"[VEIN] step={self.step} 兜底面 {f} 不可用（准心={name}{cur}）"
+                      f" → 换下一个", flush=True)
+                i += 1
+                v["n_face_i"] = i
+                continue
+            nrm = self.hit_face_normal(observation, f)
+            land = None if nrm is None else (f[0] + nrm[0], f[1] + nrm[1],
+                                             f[2] + nrm[2])
+            if land != n:
+                print(f"[VEIN] step={self.step} 兜底面 {f}（法线 {nrm}）落点 {land} "
+                      f"≠ 目标 {n} → 换下一个", flush=True)
+                i += 1
+                v["n_face_i"] = i
+                continue
+            v["place_pending"] = True
+            print(f"[VEIN] step={self.step} 兜底落点确认：瞄 {name}{f}（法线 {nrm}）"
+                  f" → 熔炉必落 {n}", flush=True)
+            return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+        self.vein_cap_failed = True
+        print(f"[VEIN] step={self.step} 兜底也放不下熔炉 → 记录后回矿道", flush=True)
+        return self._vein_done("熔炉放不下")
+
+    def _walk_to_xz(self, observation, tx, tz, tol=0.15):
+        """朝世界坐标 (tx,tz) 走过去：先转到那个方向，再按前进键。到位返回 None。
+
+        为什么不用 _tun_center_move：那个只会「左右横移」，当要移动的轴正好和
+        朝向平行时，横移落到垂直轴上去 —— 实测会朝反方向走（world-rbp218_m 步 4365）。
+        """
+        px, _, pz = observation["position"]
+        dx, dz = tx - px, tz - pz
+        if abs(dx) <= tol and abs(dz) <= tol:
+            return None
+        want_yaw = math.degrees(math.atan2(-dx, dz)) % 360.0
+        cur = observation["orientation"]
+        dyaw = (want_yaw - cur["yaw"] + 540) % 360 - 180
+        pb = self.pitch_action(observation, 0.0)          # 先平视
+        if abs(dyaw) > 12:                                # 差得远：先转身
+            yb = max(-12, min(12, int(round(dyaw / 15))))
+            return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+        if pb != 12:                                      # 朝向基本对，先把俯仰摆平
+            return [0, 0, 0, pb, 12, 0, 0, 0]
+        return [1, 0, 0, 12, 12, 0, 0, 0]                 # 前进
 
     def tunnel(self, observation):
         """平视 → 挖前方上格 A → 挖 A 下方 B → 验 B 下方 C 是否实心 →
@@ -2661,6 +3049,11 @@ class Agent:
                 self.dig_probe = 0
             return "PAIR"
 
+        # ⑦后半 · 熔炼 → 铁锭 → 铁镐（[我] 2026-11-17）：熔炉已放好就交棒给 SMELT
+        if (self.furnace_pos is not None and inv.get("iron_pickaxe", 0) < 1
+                and self.smelt_stage != "DONE"):
+            return "SMELT"
+
         return "CRAFT"
 
     def table_needed(self, observation):
@@ -2679,7 +3072,11 @@ class Agent:
                     or inv.get("iron_pickaxe", 0) >= 1)
         return ((not has_pick)
                 or (inv.get("stone_pickaxe", 0) < 1 and cob >= STONE_NEED)
-                or (inv.get("furnace", 0) < 1 and cob >= FURNACE_NEED))
+                or (inv.get("furnace", 0) < 1 and cob >= FURNACE_NEED)
+                # [我] 2026-11-17：第二把石镐也是 3x3 配方，必须把工作台算进来，
+                # 否则 next_craft 想合第二把镐却没有台子 -> craft 连败、规划死循环
+                or (inv.get("stone_pickaxe", 0) < STONE_PICKS_WANTED
+                    and cob >= STONE_NEED))
 
     def next_craft(self, observation):
         """按依赖顺序决定下一个动作。返回 ("craft"|"place", 物品名) 或 None。
@@ -2746,8 +3143,16 @@ class Agent:
                 return ("craft", "planks") if logs > 0 else None
             return ("craft", "wooden_pickaxe")
 
-        # 3) 石镐（要先有 3 圆石，不够就返回 None 交给 DIG）
-        if not stone_pick:
+        # 2.5) 木棍先备到 12 根（[我] 2026-11-17：多合一次，后面熔炼/火把/铁镐都够）
+        if sticks < STICKS_WANTED:
+            if planks < 2:
+                if logs > 0:
+                    return ("craft", "planks")
+                return None
+            return ("craft", "stick")
+
+        # 3) 石镐 ×2（每把 3 圆石，不够就返回 None 交给 DIG）
+        if inv.get("stone_pickaxe", 0) < STONE_PICKS_WANTED:
             if sticks < 2:
                 if planks < 2:
                     return ("craft", "planks") if logs > 0 else None
@@ -3366,9 +3771,12 @@ class Agent:
             self.tun_stage = None
             self.phase = "TUNNEL"
             return list(NOOP)
-        if need > 0 and cob >= need:
-            print(f"[PAIR] 圆石 {cob}/{need} → 转合成", flush=True)
+        # [我] 2026-11-17：只在「整轮刚跑完、人还跨在两格中央」时才允许退出 PAIR
+        # 去放工作台/合成；否则人会在半挖状态下掉进一格，再也跨不回交界。
+        if need > 0 and cob >= need and self.pair_cycle_done:
+            print(f"[PAIR] 圆石 {cob}/{need}、且整轮刚跑完 → 转合成", flush=True)
             self.phase = "CRAFT"
+            self.pair_cycle_done = False
             return list(NOOP)
         self.dig_steps += 1
         if self.dig_steps > PAIR_MAX_STEPS:
@@ -3465,6 +3873,7 @@ class Agent:
                   f"（脚下实拍，非估算）｜第二格由几何算出={self.pair_target2}", flush=True)
             return [0, 0, 0, 12, 12, 3, 0, 0]
 
+        self.pair_cycle_done = False
         if self.pair_stage == "MINE":
             if cur == self.pair_target and self.pair_mine < PAIR_MINE_MAX:
                 self.pair_mine += 1
@@ -3578,6 +3987,7 @@ class Agent:
                 front_frac = (gx if front_axis == 0 else gz)
                 need_front = max(0.0, PAIR_EDGE_SAFE - abs(front_frac))
                 if need_front == 0.0 and abs(side_gap) <= PAIR_ALIGN_TOL:
+                    self.pair_cycle_done = True     # 整轮跑完，人仍跨在两格中央
                     self.pair_stage, self.pair_mine = "LOOK", 0
                     print(f"[PAIR] step={self.step} 落到 y={y:.2f} 圆石={cob} → 下一层"
                           f"（交界保持 横向{side_gap:+.2f} 前向离边界{abs(front_frac):.2f}，免对齐）",
@@ -3613,6 +4023,522 @@ class Agent:
     # 【工作台事务】TABLE —— 井里放工作台的正确做法（用户方案 2026-11-11）
     #
     #   ① ALIGN   平移到「一格的正中心」站好（井里两格，人只占其中一格）
+    # ======================================================================
+    #  ⑧ SMELT —— 熔炼 → 铁锭 → 铁镐（[我] 2026-11-17 口述流程）
+    #  源码判据（镜像内 Malmo：NearbySmeltCommandsImplementation + CraftingHelper）：
+    #   · action[5]=4 且 [6]=239(iron_ingot) → 环境派发 smeltNearby
+    #   · 门槛：头部到熔炉方块中心 ≤5 格且在视野（水平 ±35°、垂直 ±21.9°）→ 必须先瞄准
+    #   · 熔炼**瞬时完成**（源码注释："returns instantly, disregarding cooking times"）
+    #   · 原料从背包扣、燃料也从背包扣（每次 200 tick；木板 300 tick/块 → 3 锭要 2 块）
+    #   · 产物直接进背包 → 环境里不存在「把矿石/木板塞进熔炉再等 10 秒」这套
+    #  ① AIM 对准熔炉 → ② BURN 一次一发 craft[239] → ③ BREAK 破坏回收熔炉
+    #  → ④ TABLE 把工作台放到熔炉原位 → ⑤ PICK craft[146] 铁镐
+    # ======================================================================
+    SMELT_NEED = 3
+    SMELT_COOK_TICKS = 200      # TileEntityFurnace.getCookTime()
+    PLANK_TICKS = 300           # 木板燃烧时间
+    STICK_TICKS = 100
+
+    @staticmethod
+    def hit_face_normal(observation, cell):
+        """已知准心命中 cell 时，反推「命中的是哪一个面」，返回朝外的法线。
+
+        原理（[我] 2026-11-17 定）：MC 的放置落点 = 命中格 + 命中面法线。
+        所以只要能算出法线，就能判断「瞄准这一格放置，会落到哪一格」。
+        这里用眼位 + 当前朝向做射线-方块求交，取进入参数最大的那个轴，
+        法线 = 与该轴射线方向相反的方向。
+        """
+        px, py, pz = observation["position"]
+        eye = (px, py + 1.62, pz)
+        yaw = math.radians(observation["orientation"]["yaw"])
+        pitch = math.radians(observation["orientation"]["pitch"])
+        d = (-math.sin(yaw) * math.cos(pitch),
+             -math.sin(pitch),
+             math.cos(yaw) * math.cos(pitch))
+        lo = (cell[0], cell[1], cell[2])
+        hi = (cell[0] + 1.0, cell[1] + 1.0, cell[2] + 1.0)
+        best_t, axis, sign = -1e9, None, 0
+        for a in range(3):
+            if abs(d[a]) < 1e-9:
+                continue
+            t1 = (lo[a] - eye[a]) / d[a]
+            t2 = (hi[a] - eye[a]) / d[a]
+            t_near = min(t1, t2)        # 进入这一层薄板的参数
+            # 进入 AABB 的那一面 = 「各轴 t_near 里最大的那个轴」
+            if t_near > best_t:
+                best_t, axis, sign = t_near, a, (-1 if d[a] > 0 else 1)
+        if axis is None:
+            return None
+        n = [0, 0, 0]
+        n[axis] = sign
+        return tuple(n)
+
+    def place_face_order(self, observation, target):
+        """由「人眼位置 → 目标格中心」的方向，推算该瞄哪一个面（不用瞎扫）。
+
+        原理：要把方块放进 T，必须打中 T **对面那一侧**邻居的、朝向 T 的那一面。
+        所以取 d = T中心 − 眼睛，按 |d| 分量从大到小排序，逐轴取「指向 T 的那一侧」
+        邻居 N = T + n（n 是轴单位向量），射线就会先穿过 T 再撞到 N，落点必然是 T。
+        只有 N 不是实心（准心没命中它）时，才退到次大的轴。
+        """
+        px, py, pz = observation["position"]
+        eye = (px, py + 1.62, pz)
+        c = (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5)
+        d = (c[0] - eye[0], c[1] - eye[1], c[2] - eye[2])
+        order = sorted(range(3), key=lambda a: -abs(d[a]))
+        faces = []
+        for a in order:
+            if abs(d[a]) < 1e-6:
+                continue
+            n = [0, 0, 0]
+            n[a] = 1 if d[a] > 0 else -1
+            n = tuple(n)
+            faces.append(((target[0] + n[0], target[1] + n[1], target[2] + n[2]), n))
+        # 剩下的轴也补上（万一三个轴都不满足）
+        for n in ((0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0)):
+            f = (target[0] + n[0], target[1] + n[1], target[2] + n[2])
+            if all(f != g for g, _ in faces):
+                faces.append((f, n))
+        return faces
+
+    @staticmethod
+    def body_cells(observation):
+        """玩家身体占的两格（脚格 + 头格）：这两格放不进方块。"""
+        px, py, pz = observation["position"]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        y0 = int(math.floor(py))
+        return {(cx, y0, cz), (cx, y0 + 1, cz)}
+
+    def plan_place_target(self, observation, target, cur, name):
+        """在 6 个邻居里找一个「瞄准它就能把方块放进 target」的面。
+
+        返回 (face_cell, ok)；ok=True 表示当前准心已经停在正确的面上，
+        可以直接发放置动作（因为落点必然 = target）。
+        """
+        if target in self.body_cells(observation):
+            return None, False          # 自己身上放不了方块
+        for face, n in self.place_face_order(observation, target):
+            if cur == face and name not in NOT_PLACE_ON \
+                    and name not in (None, "lava", "water"):
+                nrm = self.hit_face_normal(observation, face)
+                if nrm is not None and (face[0] + nrm[0], face[1] + nrm[1],
+                                        face[2] + nrm[2]) == target:
+                    return face, True
+        return None, False
+
+    # ================= ⑨ 火把支线（矿道里挖到煤就立刻做）=================
+    def torch_task(self, observation):
+        """挖到煤 → 合 1 次火把 → 在脚下放一根 → 切回石镐。
+
+        返回动作；返回 None 表示「现在不该做/已经做完」，交回原来的流程。
+        （铁镐一到手本局即结束，所以火把必须抢在铁镐之前完成）
+        """
+        inv = self.inv_counts(observation)
+        if self.torch_stage is None:
+            if inv.get("coal", 0) < 1 or inv.get("torch", 0) >= 1:
+                return None                      # 没煤 或 已经有火把
+            if inv.get("stick", 0) < 1:
+                return None
+            self.torch_stage = "CRAFT"
+            print(f"[TORCH] step={self.step} 挖到煤 → 合火把（煤 {inv.get('coal')} + "
+                  f"木棍 {inv.get('stick')}）", flush=True)
+
+        if self.torch_stage == "CRAFT":
+            self.torch_stage = "VERIFY"
+            self.smelt_try = 0
+            return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["torch"], 0]
+
+        if self.torch_stage == "VERIFY":
+            if inv.get("torch", 0) >= 1:
+                print(f"[TORCH] step={self.step} 火把到手（{inv.get('torch')} 支）"
+                      f" → 在脚下放一根", flush=True)
+                self.torch_stage = "PLACE"
+                return list(NOOP)
+            self.smelt_try = getattr(self, "smelt_try", 0) + 1
+            if self.smelt_try > 3:
+                print(f"[TORCH] step={self.step} 火把合不出来 → 放弃支线", flush=True)
+                self.torch_stage = "DONE"
+                return None
+            return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["torch"], 0]
+
+        if self.torch_stage == "PLACE":
+            slot = self.slot_of(observation, "torch")
+            if slot is None:
+                self.torch_stage = "EQUIP"
+                return list(NOOP)
+            px, py, pz = observation["position"]
+            cx, cz = int(math.floor(px)), int(math.floor(pz))
+            floor = (cx, int(math.floor(py)) - 1, cz)     # 脚下方块：火把放到它顶面
+            yb, pb = EnvPerception.aim_at(observation, *floor)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            hit = observation.get("crosshair_hit") or {}
+            cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                   hit.get("traced_block_z"))
+            if cur != floor:
+                return list(self.turn(1))
+            print(f"[TORCH] step={self.step} 对准脚下 {floor} → 放置火把", flush=True)
+            self.torch_stage = "EQUIP"
+            return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+
+        if self.torch_stage == "EQUIP":
+            act = self.ensure_pickaxe(observation)        # 切回石镐继续挖矿
+            if act is not None:
+                return act
+            print(f"[TORCH] step={self.step} 已切回石镐 → 继续原流程", flush=True)
+            self.torch_stage = "DONE"
+            return None
+
+        return None
+
+    def smelt_burn_ticks(self, inv):
+        """背包里的总燃烧时间（tick）。"""
+        return (inv.get("planks", 0) * self.PLANK_TICKS
+                + inv.get("stick", 0) * self.STICK_TICKS
+                + inv.get("log", 0) * self.PLANK_TICKS
+                + inv.get("log2", 0) * self.PLANK_TICKS)
+
+    def smelt_task(self, observation):
+        inv = self.inv_counts(observation)
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        cur = (int(cur[0]), int(cur[1]), int(cur[2])) if cur[0] is not None \
+            else (None, None, None)
+
+        if self.smelt_stage is None:
+            self.smelt_stage, self.smelt_ok = "AIM", 0
+            self.smelt_try, self.smelt_pending, self.smelt_steps = 0, False, 0
+            print(f"[SMELT] step={self.step} 开始：熔炉={self.furnace_pos} "
+                  f"铁矿={inv.get('iron_ore', 0)} 木板={inv.get('planks', 0)} "
+                  f"燃料={self.smelt_burn_ticks(inv)}tick", flush=True)
+
+        # 段内步数上限：不设上限会像上一局那样空转到局末（[我] 2026-11-17）
+        self.smelt_steps = getattr(self, "smelt_steps", 0) + 1
+        if self.smelt_steps > 300:
+            return self._smelt_give_up("熔炼段超过 300 步没做完")
+
+        tgt = self.furnace_pos
+
+        # ---- 0 · 每次熔炼后核对：铁锭有没有真的多出来 ----
+        if self.smelt_pending:
+            self.smelt_pending = False
+            got = inv.get("iron_ingot", 0)
+            if got > self.smelt_ok:
+                self.smelt_ok = got
+                print(f"[SMELT] step={self.step} 熔炼成功 → 铁锭 {got}/{self.SMELT_NEED}"
+                      f"（铁矿剩 {inv.get('iron_ore', 0)}，燃料剩 "
+                      f"{self.smelt_burn_ticks(inv)}tick）", flush=True)
+            else:
+                self.smelt_try += 1
+                print(f"[SMELT] step={self.step} 熔炼没生效（铁锭仍 {got}，第 "
+                      f"{self.smelt_try} 次）", flush=True)
+                if self.smelt_try >= 4:
+                    return self._smelt_give_up("连续熔炼无效")
+
+        # ---- 1 · AIM：把准心对准熔炉（附近 + 在视野 是环境认这张炉子的条件）----
+        if self.smelt_stage == "AIM":
+            if tgt is None:
+                return self._smelt_give_up("没有熔炉坐标")
+            yb, pb = EnvPerception.aim_at(observation, *tgt)
+            if (yb != 0 or pb != 12) and self.smelt_try < 12:
+                self.smelt_try += 1
+                return self.aim(yb, pb)
+            self.smelt_try = 0
+            if cur != tgt or name != "furnace":
+                print(f"[SMELT] step={self.step} 准心不在熔炉上（{name}{cur} 期望 {tgt}）"
+                      f" → 继续瞄", flush=True)
+                act = self._tun_face(observation, observation["orientation"]["yaw"], 0.0)
+                return act if act is not None else list(NOOP)
+            print(f"[SMELT] step={self.step} 已对准熔炉 {tgt}", flush=True)
+            # 工作台还在背包 → 先放它（否则会被当燃料烧掉）；已放好就直接熔炼
+            if self.slot_of(observation, "crafting_table") is not None:
+                print(f"[SMELT] step={self.step} 先把工作台放好再熔炼", flush=True)
+                self.smelt_stage, self.smelt_try = "TABLE_PRE", 0
+            else:
+                self.smelt_stage, self.smelt_try = "ORDER", 0
+            return list(NOOP)
+
+        # ---- 1d · FINDTABLE：工作台离开背包后用准心实测它落在哪一格 ----
+        # （[我] 2026-11-17：放置的目标格是按坐标猜的，实测会偏一格；只信准心）
+        if self.smelt_stage == "FINDTABLE":
+            if cur[0] is not None and name == "crafting_table":
+                self.table_at = tuple(cur)
+                print(f"[SMELT] step={self.step} 准心实测到工作台在 {self.table_at}"
+                      f" → 回熔炉继续", flush=True)
+                self.smelt_stage, self.smelt_try = "AIM", 0
+                return list(NOOP)
+            fx, fy, fz = tgt
+            scan = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1, 2):
+                    for dz in (-1, 0, 1):
+                        scan.append((fx + dx, fy + dy, fz + dz))
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    scan.append((int(math.floor(observation["position"][0])) + dx,
+                                 int(math.floor(observation["position"][1])) + 1,
+                                 int(math.floor(observation["position"][2])) + dz))
+            i = self.smelt_try
+            if i < len(scan):
+                self.smelt_try = i + 1
+                yb, pb = EnvPerception.aim_at(observation, *scan[i])
+                return self.aim(yb, pb)
+            print(f"[SMELT] step={self.step} 扫完周围没找到工作台 → 退出熔炼段",
+                  flush=True)
+            return self._smelt_give_up("找不到工作台")
+
+
+        # ---- 1c · ORDER：只把「木板」换到最前（[我] 2026-11-17）----
+        # 燃料只用木板：3 块 = 900 tick，熔 3 铁（600）+ 烧木炭（200）都够，
+        # 木镐/木棍/原木一律不动。equip 会与「当前手持格」互换，
+        # 木板换进去后原木自然被挤到后面（只要木板原本不在原木后面就会换过来）。
+        if self.smelt_stage == "ORDER":
+            if self.smelt_try == 0:
+                order = [(x.get("slot"), x.get("item_id"))
+                         for x in (observation.get("inventory") or [])]
+                print(f"[SMELT] step={self.step} 熔炼前背包顺序 {order}", flush=True)
+                self.smelt_try = 1
+            ps = self.slot_of(observation, "planks")
+            if ps is None:
+                print(f"[SMELT] step={self.step} 没有木板 → 直接熔炼（燃料只能烧别的）",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "BURN", 0
+                return list(NOOP)
+            ls = self.slot_of(observation, "log")
+            if ls is None:
+                ls = self.slot_of(observation, "log2")
+            if ps > 0:
+                print(f"[SMELT] step={self.step} equip 木板（{ps} 号格）→ 让它排最前当燃料"
+                      f"（原木在 {ls} 号格）", flush=True)
+                return [0, 0, 0, 12, 12, 5, 0, int(ps)]
+            print(f"[SMELT] step={self.step} 木板已在手持格（原木在 {ls} 号格）"
+                  f" → 开始熔炼", flush=True)
+            self.smelt_stage, self.smelt_try = "BURN", 0
+            return list(NOOP)
+
+        # ---- 2 · BURN：每次只发一次 craft[239]（一次性动作，绝不能连发）----
+        if self.smelt_stage == "BURN":
+            if inv.get("iron_ingot", 0) >= self.SMELT_NEED:
+                print(f"[SMELT] step={self.step} 铁锭够了 "
+                      f"{inv.get('iron_ingot', 0)}/{self.SMELT_NEED} → 破坏熔炉回收",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "STICK", 0
+                return list(NOOP)
+            if inv.get("iron_ore", 0) < 1:
+                print(f"[SMELT] step={self.step} 铁矿用完（铁锭 "
+                      f"{inv.get('iron_ingot', 0)}/{self.SMELT_NEED}）→ 转破坏熔炉",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "STICK", 0
+                return list(NOOP)
+            if self.smelt_burn_ticks(inv) < self.SMELT_COOK_TICKS:
+                print(f"[SMELT] step={self.step} 燃料不够（{self.smelt_burn_ticks(inv)} "
+                      f"< {self.SMELT_COOK_TICKS} tick）→ 转破坏熔炉", flush=True)
+                self.smelt_stage, self.smelt_try = "STICK", 0
+                return list(NOOP)
+            self.smelt_pending = True
+            print(f"[SMELT] step={self.step} 发一次熔炼 craft[239]", flush=True)
+            return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["iron_ingot"], 0]
+
+        # ---- 3 · BREAK：破坏熔炉回收（同一格马上要放工作台）----
+        if self.smelt_stage == "BREAK":
+            if cur == tgt and name == "furnace":
+                self.smelt_try += 1
+                if self.smelt_try > 120:
+                    print(f"[SMELT] step={self.step} 熔炉打不掉 → 直接去放工作台",
+                          flush=True)
+                    self.smelt_stage, self.smelt_try = "TABLE", 0
+                    return list(NOOP)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[SMELT] step={self.step} 熔炉已回收（背包熔炉="
+                  f"{inv.get('furnace', 0)}）→ 工作台在 {self.table_at}，合木棍/铁镐",
+                  flush=True)
+            self.smelt_stage, self.smelt_try = "STICK", 0
+            return list(NOOP)
+
+        # ---- 3b · TABLE_CRAFT：背包没有工作台就自己合一张（2×2，不需要台子）----
+        if self.smelt_stage == "TABLE_CRAFT":
+            if self.slot_of(observation, "crafting_table") is not None:
+                self.smelt_stage, self.smelt_try = "TABLE", 0
+                return list(NOOP)
+            if inv.get("planks", 0) >= 4:
+                self.smelt_try += 1
+                if self.smelt_try > 4:
+                    return self._smelt_give_up("工作台合不出来")
+                print(f"[SMELT] step={self.step} 发合成工作台 craft[7]"
+                      f"（第 {self.smelt_try} 次）", flush=True)
+                return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["crafting_table"], 0]
+            if (inv.get("log", 0) + inv.get("log2", 0)) >= 1:
+                print(f"[SMELT] step={self.step} 木板不够 → 先把原木解成木板 craft[29]",
+                      flush=True)
+                return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["planks"], 0]
+            return self._smelt_give_up("木板不够，做不出工作台")
+
+        # ---- 4 · TABLE：把工作台放到熔炉原来的位置 ----
+        if self.smelt_stage == "TABLE":
+            slot = self.slot_of(observation, "crafting_table")
+            if slot is None:
+                if self.smelt_try == 0:
+                    return self._smelt_give_up("背包里没有工作台")
+                print(f"[SMELT] step={self.step} 工作台已放下（背包已无工作台）"
+                      f" → 合木棍 → 合铁镐", flush=True)
+                self.smelt_stage, self.smelt_try = "STICK", 0
+                return list(NOOP)
+            if self.table_at is None:
+                self.table_at = tgt
+            tx, ty, tz = self.table_at
+            faces = [(tx, ty - 1, tz), (tx, ty + 1, tz),
+                     (tx + 1, ty, tz), (tx - 1, ty, tz),
+                     (tx, ty, tz + 1), (tx, ty, tz - 1)]
+            i = self.smelt_try
+            while i < len(faces):
+                f = faces[i]
+                yb, pb = EnvPerception.aim_at(observation, *f)
+                if (yb != 0 or pb != 12):
+                    self.smelt_try = i
+                    return self.aim(yb, pb)
+                if cur != f or name in NOT_PLACE_ON or name in (None, "lava", "water"):
+                    i += 1
+                    self.smelt_try = i
+                    continue
+                self.smelt_try = i + 1
+                print(f"[SMELT] step={self.step} 对准 {name}{f} → 放置工作台"
+                      f"（目标格 {self.table_at}）", flush=True)
+                return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+            return self._smelt_give_up("工作台放不下")
+
+        # ---- 5 · STICK：先合木棍（2 木板 → 4 木棍），3×3 之前把料备齐 ----
+        if self.smelt_stage == "STICK":
+            if inv.get("stick", 0) >= 2:
+                print(f"[SMELT] step={self.step} 木棍够（{inv.get('stick', 0)}）"
+                      f" → 先过火把门，再合铁镐", flush=True)
+                self.smelt_stage, self.smelt_try = "TOCHK", 0
+                return list(NOOP)
+            if inv.get("planks", 0) < 2:
+                return self._smelt_give_up("木板不足，做不出木棍")
+            self.smelt_try += 1
+            if self.smelt_try > 4:
+                return self._smelt_give_up("木棍合成多次无效")
+            print(f"[SMELT] step={self.step} 发合成木棍 craft[41]（第 {self.smelt_try} 次）",
+                  flush=True)
+            return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["stick"], 0]
+
+        # ---- 6 · PICK：合成铁镐（3 锭 + 2 木棍，3×3 需工作台，先瞄准）----
+        if self.smelt_stage == "PICK":
+            if inv.get("iron_pickaxe", 0) >= 1:
+                print(f"[SMELT] step={self.step} ★ 铁镐到手 → 主线完成", flush=True)
+                self.smelt_stage = "DONE"
+                self.phase = "CRAFT"
+                return list(NOOP)
+            if inv.get("iron_ingot", 0) < self.SMELT_NEED:
+                return self._smelt_give_up("铁锭不足，无法合成铁镐")
+            if inv.get("stick", 0) < 2:
+                return self._smelt_give_up("木棍不足，无法合成铁镐")
+            if self.table_at is not None:
+                yb, pb = EnvPerception.aim_at(observation, *self.table_at)
+                if yb != 0 or pb != 12:
+                    return self.aim(yb, pb)
+                # 只信准心实测：必须真的命中工作台才算「环境认这张台」
+                if cur != self.table_at or name != "crafting_table":
+                    self.smelt_try += 1
+                    if self.smelt_try > 20:
+                        return self._smelt_give_up(
+                            f"准心对不上工作台（准心={name}{cur} 期望={self.table_at}）")
+                    return list(self.turn(1))
+            self.smelt_try += 1
+            if self.smelt_try > 8:
+                return self._smelt_give_up("铁镐合成多次无效")
+            print(f"[SMELT] step={self.step} 发合成 craft[146]（第 {self.smelt_try} 次）",
+                  flush=True)
+            return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["iron_pickaxe"], 0]
+
+        # ---- 7 · TOCHK：合铁镐之前先确保火把做过了（铁镐一到手本局即结束）----
+        if self.smelt_stage == "TOCHK":
+            if inv.get("torch", 0) >= 1:
+                print(f"[SMELT] step={self.step} 火把已经有了 → 直接合铁镐", flush=True)
+                self.smelt_stage, self.smelt_try = "PICK", 0
+                return list(NOOP)
+            if inv.get("coal", 0) >= 1:
+                print(f"[SMELT] step={self.step} 有煤 {inv.get('coal')} 个 → 直接合火把",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "TORCH", 0
+                return list(NOOP)
+            if (inv.get("log", 0) + inv.get("log2", 0)) >= 1:
+                print(f"[SMELT] step={self.step} 没煤、有原木 → 先烧木炭", flush=True)
+                self.smelt_stage, self.smelt_try = "CHARCOAL", 0
+                return list(NOOP)
+            print(f"[SMELT] step={self.step} 没煤也没原木 → 跳过火把，直接合铁镐",
+                  flush=True)
+            self.smelt_stage, self.smelt_try = "PICK", 0
+            return list(NOOP)
+
+        # ---- 7b · CHARCOAL：烧原木得木炭（物品名是 coal）----
+        if self.smelt_stage == "CHARCOAL":
+            if inv.get("coal", 0) >= 1:
+                print(f"[SMELT] step={self.step} 木炭烧出来了（coal×{inv.get('coal')}）",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "TORCH", 0
+                return list(NOOP)
+            if self.smelt_try < 4:
+                self.smelt_try += 1
+                print(f"[SMELT] step={self.step} 发一次熔炼 craft[227]（烧原木→木炭）",
+                      flush=True)
+                return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["coal"], 0]
+            print(f"[SMELT] step={self.step} 木炭没烧出来 → 放弃火把，直接合铁镐",
+                  flush=True)
+            self.smelt_stage, self.smelt_try = "PICK", 0
+            return list(NOOP)
+
+        # ---- 7c · TORCH：煤/木炭 + 木棍 → 4 火把 ----
+        if self.smelt_stage == "TORCH":
+            if inv.get("torch", 0) >= 1:
+                print(f"[SMELT] step={self.step} 火把到手（{inv.get('torch')} 支）",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "TORCH_PLACE", 0
+                return list(NOOP)
+            if self.smelt_try > 3:
+                print(f"[SMELT] step={self.step} 火把合不出来 → 直接合铁镐", flush=True)
+                self.smelt_stage, self.smelt_try = "PICK", 0
+                return list(NOOP)
+            self.smelt_try += 1
+            print(f"[SMELT] step={self.step} 发合成火把 craft[48]（第 {self.smelt_try} 次）",
+                  flush=True)
+            return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["torch"], 0]
+
+        # ---- 7d · TORCH_PLACE：在脚下放一根火把 ----
+        if self.smelt_stage == "TORCH_PLACE":
+            slot = self.slot_of(observation, "torch")
+            if slot is None:
+                self.smelt_stage, self.smelt_try = "PICK", 0
+                return list(NOOP)
+            px, py, pz = observation["position"]
+            floor = (int(math.floor(px)), int(math.floor(py)) - 1, int(math.floor(pz)))
+            yb, pb = EnvPerception.aim_at(observation, *floor)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur != floor:
+                self.smelt_try += 1
+                if self.smelt_try > 12:
+                    self.smelt_stage, self.smelt_try = "PICK", 0
+                    return list(NOOP)
+                return list(self.turn(1))
+            print(f"[SMELT] step={self.step} 脚下放一根火把 {floor} → 回去合铁镐",
+                  flush=True)
+            self.smelt_stage, self.smelt_try = "PICK", 0
+            return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+
+        return list(NOOP)
+    def _smelt_give_up(self, why):
+        print(f"[SMELT] step={self.step} {why} → 熔炼段结束，回 S0", flush=True)
+        self.smelt_stage = "DONE"
+        self.phase = "S0"
+        return list(NOOP)
+
+    # ======================================================================
+    #  ⑨ TABLE 事务 —— 井里放工作台的正确做法（下方是原说明）
+    # ======================================================================
+    #   ① ALIGN   沿交界站好（a 格中心）
     #   ② FACE    转头朝相邻那一格（另一格），准备把工作台放到那里
     #   ③ AIM     用 aim_at 按坐标对准「邻格下面的地面块」，并核对准心真的命中它
     #             —— 绝不用"埋头 50° 往脚前地面放"：井里脚前就是自己站的格，必败
