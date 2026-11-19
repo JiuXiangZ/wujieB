@@ -160,9 +160,47 @@ TUN_MAX_STEPS = 6000     # 水平矿道总步数上限（2026-11-12 由 1500 提
                          # 1500 步只够挖 30 格，撞矿概率太低；正式局无步数上限，
                          # 受 3600 秒约束，6000 步 ≈ 130 格）
 PICK_RANK = {"wooden_pickaxe": 1, "stone_pickaxe": 2, "iron_pickaxe": 3}
+# 拆工作台「砍多少步算打不破」：工作台硬度 2.5，徒手/镐敲都约 75 tick = 75 步
+# （石头 1.5 硬度实测 17~22 步就破，对得上「1 步 = 1 tick」）。
+# 原来只给 80 步 —— 只比理论值多 5 步，实战必失败（world-pumz57ix 步 447 实测）。
+TBL_BREAK_MAX = 240
+# 前进卡住自愈（[我] 2026-11-18 方案 A）：连续几步没挪动 → 破坏前方头格/脚格 → 查地板
+TUN_ADV_STUCK = 3        # 连续几步位置不变就判定「被挡住」
+# [我] 2026-11-18 口径：**只在这种情况下例外** —— 最后一块矿是「地板矿」（在地板层/
+# 脚下层）时，熔炉不放矿格，改用「居中平视对齐轴 → 破坏面前的格 → 放熔炉」，
+# 熔完破坏熔炉回收，再在熔炉空出来的那格放工作台合铁镐。
+# 其它情况（熔炉正常放在矿格里）**保持原设计**：熔炼前照旧预放工作台。
+SMELT_PREPLACE_TABLE = True
+# ==== 临时验证开关（[我] 2026-11-18 要求；定稿前必须改回 None）====
+# 作用：进水平矿道时强制一个初始掘进方向，用来在短场景里直奔已知矿脉、
+# 验证「矿脉 → 熔炉 → 熔 3 锭 → 铁镐」这段下游链路。
+# 依据：体素诊断显示 seed 44 出生点 +z 方向 13 格处有 8 块铁（(-7,53,257) 一窝）。
+TUN_FORCE_HDIR = (0, 1)
+TUN_ADV_CLEARS_MAX = 12  # 同一处最多清几次（沙砾会连锁塌落，4 次不够）→ 超了才停手
+TUN_STABLE = 2           # 「准心不再命中该格」要连续几步才算稳定（防读数抖动误判）
+# 沙土类（沙砾/沙子）：镐对它没有加速，破一块照样约 18 步，但**照样扣 1 点耐久**。
+# [我] 2026-11-18：清这种方块前先把手里换成泥土，破完再换回镐 —— 省耐久，速度不变。
+TUN_GRAVEL = {"gravel", "sand"}
+TUN_SWAP_ITEM = "dirt"   # 换手用的杂物（优先泥土，没有就跳过换手）
+PAIR_HANDOFF = ("HANDOFF_C", "HANDOFF_P", "HANDOFF_Y")   # PAIR→矿道 交接三步的子阶段
+PAIR_HANDOFF_TOL = 0.12    # 交接①「回到格中心」的容差（一步 0.216）
+PAIR_HANDOFF_MAX = 10      # 交接①最多挪几步，超了就带着残差进矿道（只记日志）
 PAIR_SETTLE = 10         # 挖完 / 待落地的观察步数上限
 PAIR_MAX_STEPS = 1400    # PAIR 单次下挖的步数上限（与旧模块的 DIG_MAX 分开）
                          # 实测每层约 55~70 步、11 个圆石约需 800 步，DIG_MAX=500 会提前停
+
+# ---- PAIR 前置保障 SITE（[我] 2026-11-18 口述算法，2026-11-18 [AI] 实现）----
+# 目的：先确认「脚下这格 + 顺时针某个方向上的一格」能组成一块
+#       「水平能自由横移的 2 格空腔」的站位，再去对齐；否则对齐必然被墙夹死。
+SITE_CENTER_TOL = 0.12   # 居中判定：x / z 各自离格中心 ≤ 该值（一步 0.216）
+SITE_YAW_TOL = 7         # 朝向判定：离目标轴向 ≤ 该角度就认（转头一格 = 15°）
+SITE_MOVE_TOL = 0.10     # 走到交界判定：离交界 ≤ 该值就交 ALIGN
+SITE_MAX_CLEAR = 6       # 单个方向最多清掉几块「非实体」挡路方块
+# 无碰撞方块：射线若真的打到它们，就按 [我] 的要求「破坏该非实体方块」。
+# （若环境射线直接穿过它们，则会读成「空腔」——功能上同样可以站，已在日志里区分。）
+SITE_NOSOLID = {"tallgrass", "grass", "fern", "deadbush", "yellow_flower", "red_flower",
+                "sapling", "vine", "torch", "reeds", "brown_mushroom", "red_mushroom",
+                "double_plant", "snow_layer", "air"}
 
 # ============ 感知参数：全向扫描的采样网格 ============
 # 依据：行走模块设计.md §5 L2（pitch 45° 下视反解前方地面高度 g = EYE_H − d/√2）
@@ -486,10 +524,14 @@ class Agent:
         self.craft_wait = 0         # 合成/放置后的冷却步数
         self.craft_tries = 0        # 同一目标连续尝试次数
         self.placed_table = False   # 是否已有可用的工作台
+        # [我] 2026-11-18：石镐按「累计获得过几把」算，不按「此刻手上几把」算。
+        # 规划只承诺累计 2 把（含开局预设）；磨坏一把不等于需要再补一把。
+        self.picks_peak = 0         # 石镐数量见过的最大值 = 累计获得数
         # ---- ⑦ 矿脉收尾（整局级，不能被「隧道重启」清掉）----
         self.vein_last_ore = None   # 最后打掉的那块矿（收尾时熔炉的目标格）
         self.vein_cap_failed = False  # 收尾放熔炉失败过一次就不再反复重试
         self.furnace_ready = False  # 熔炉已放好 → 不再挖矿（等熔炼模块接手）
+        self.smelt_skip_preplace = False  # 例外收尾（地板矿）时才跳过"熔炼前预放工作台"
         # ---- ⑧ 熔炼收尾（整局级）----
         self.furnace_pos = None     # 已放置熔炉的方块坐标（熔炼的视野锚点）
         self.smelt_stage = None     # None / AIM / BURN / VERIFY / BREAK / TABLE / PICK / DONE
@@ -602,6 +644,7 @@ class Agent:
         self.tbl_fail = 0           # 事务失败次数（对齐失败 / 放置无效）
         self.table_gave_up = False  # 事务连续失败后不再尝试（防止无限重试）
         self.table_pos = None       # 已放置工作台的方块坐标（合成前要对准它）
+        self.table_aim_extra = 0    # 「台子在熔炉正下方」时额外低头的次数（最多 3）
         self.tbl_ground = None      # 放置时被对准的那一格（工作台在它正上方）
         self.need_teardown = False  # 工作台放在井里，合成完必须拆掉（否则堵住下挖）
         self.pair_base_yaw = None   # 基准朝向（轴线按它定义，每层摆回它）
@@ -613,6 +656,14 @@ class Agent:
     # ---------- 主循环：环境每步调用一次 ----------
     def act(self, observation):
         self.step += 1
+        # 累计获得口径：石镐数量取历史最大值（磨坏减少不影响它）
+        try:
+            _sp = sum(int(it.get("quantity", 0)) for it in (observation.get("inventory") or [])
+                      if it.get("item_id") == "stone_pickaxe")
+        except (TypeError, ValueError):
+            _sp = 0
+        if _sp > self.picks_peak:
+            self.picks_peak = _sp
         pos = observation["position"]
         self.pos_hist.append((pos[0], pos[2]))
         if len(self.pos_hist) > 8:
@@ -1610,11 +1661,13 @@ class Agent:
         (6, 60),     # 4 右 · 下方  （右转 90° 低头 60°）
         (0, 0),      # 5 正 · 平    （回正；读数与 0 位重复）
         (0, 60),     # 6 正 · 下方  （前方低头 60°：前方那格的下一层）
-        (0, -90),    # 7 头上       （抬头 90°）
-        (0, 90),     # 8 脚下       （低头 90°）
-        (0, 0),      # 9 回平视     （复位用）
+        # [我] 2026-11-18：**头上（抬头 90°）不做**，只保留脚下。
+        (0, 90),     # 7 脚下       （低头 90°：自己脚下那一格 = 矿业最可能紧贴的那层）
+        (0, 0),      # 8 回平视     （复位用）
     )
-    # 真正要看的 8 个方块：正平 / 正下 / 左平 / 左下 / 右平 / 右下 / 头上 / 脚下。
+    # 真正要看的方块：正平 / 正下 / 左平 / 左下 / 右平 / 右下 / 脚下。
+    # 「脚下」这格在矿脉优先级里属"次优先"（先挖其它方向，都没有才动它）。
+    TUN_SCAN_LOW = (7,)     # 上面序列里「脚下」的序号（换表时要跟着改）
     # 为什么低头是 60° 而不是 45°：眼睛在脚底上方 1.62 格、正对邻列出面距离 0.5 格，
     # 45° 射线到达邻列时仍在「平」那层（实测 steps.jsonl 步 4537：站格中心、低头 45°
     # 打到的是左邻平层），只有把平层先挖掉才看得见下层。压到 60° 后射线进入邻列时已经
@@ -1686,7 +1739,11 @@ class Agent:
             # 刚进矿道：PAIR 已经把人放在两格交界上了，不需要先扫描、也不需要重新对齐，
             # 直接把面前这两格挖开（第一格才用 aim_at 定位）。扫描从"走进去之后"开始。
             self.tun_v2_stage = "AIM_U"
-            self.tun_hdir = self._tun_heading_of(observation["orientation"]["yaw"])
+            self.tun_hdir = (TUN_FORCE_HDIR
+                             or self._tun_heading_of(observation["orientation"]["yaw"]))
+            if TUN_FORCE_HDIR:
+                print(f"[TUN2] 临时开关生效：强制掘进方向 {TUN_FORCE_HDIR}（验证下游用）",
+                      flush=True)
             self.tun_path = []
             self.tun_scan_i = 0
             self.tun_seen = []
@@ -1698,6 +1755,10 @@ class Agent:
             self.tun_base_yaw = observation["orientation"]["yaw"]
             self.tun_block, self.tun_lower = None, None
             self.tun_center_try, self.tun_clear_n = 0, 0
+            self.tun_adv_stuck, self.tun_adv_pos = 0, None   # 前进卡住自愈用（方案 A）
+            self.tun_adv_clears = 0
+            self.tun_block_gone = 0                          # 「准心不再命中」连续计数
+            self.tun_swap = False                            # 清沙土时是否已换出杂物
             self.tun_clear, self.tun_entry = None, None
             self.tun_first_block = True
             self._vein_init()          # 矿脉阶段（⑦）状态清零
@@ -1711,7 +1772,9 @@ class Agent:
             self.mark_dig_failed()
             return list(NOOP)
         act = self.ensure_pickaxe(observation)
-        if act is not None:
+        if act is not None and not self.tun_swap:
+            # tun_swap=True 表示「正在拿杂物清沙砾」——这时不能把镐换回来，
+            # 否则会和 SWAP_OUT 来回打架（每步换一次手）。
             return act
 
         # ---- 矿脉阶段进行中 → 交给它，不走矿道流程 ----
@@ -1748,6 +1811,10 @@ class Agent:
             act = self._tun_face(observation, observation["orientation"]["yaw"], 0.0)
             if act is not None:
                 return act
+            # [我] 2026-11-18：扫描基准每轮都取「当前朝向」。
+            # 原来只在矿道初始化时记一次绝对值，分支转向 90° 后基准还是旧的 →
+            # 5 个扫描位整体指错方向（去扫已挖空的来路）。
+            self.tun_base_yaw = observation["orientation"]["yaw"]
             self.tun_seen, self.tun_scan_i = [], 0
             self.tun_v2_stage = "SCAN"
             return list(NOOP)
@@ -1757,7 +1824,7 @@ class Agent:
             if self.tun_scan_i >= len(self.TUN_SCAN_SEQ):
                 # [我] 2026-11-12：同一轮同时扫到「头上 / 脚下」和其它方向的矿时，
                 # 优先挖其它方向；只有其它方向都没有，才动头上 / 脚下。同级按扫描顺序。
-                ore = [(1 if slot in (7, 8) else 0, i, slot, c)
+                ore = [(1 if slot in self.TUN_SCAN_LOW else 0, i, slot, c)
                        for i, (n, c, slot) in enumerate(self.tun_seen)
                        if n == "iron_ore" and c[0] is not None]
                 ore.sort(key=lambda item: (item[0], item[1]))
@@ -1908,6 +1975,45 @@ class Agent:
             u, l, c = self._tun_front3(observation)
             tgt = self.tun_target or (u[0], u[2])
             if (int(math.floor(px)), int(math.floor(pz))) != tgt:
+                # [我] 2026-11-18（方案 A）：卡住自愈 ——
+                # 连续 3 步「位置一点没动」就认为路上有东西挡着：
+                # 把「准心命中的那格」当机头格（没有命中就用坐标算出的前方头格），
+                # 一直破坏到它不存在，再破坏它下面一格，然后核对地板决定前进还是转。
+                here = (round(px, 2), round(pz, 2))
+                if here == self.tun_adv_pos:
+                    self.tun_adv_stuck += 1
+                else:
+                    self.tun_adv_pos, self.tun_adv_stuck = here, 0
+                if self.tun_adv_stuck >= TUN_ADV_STUCK:
+                    if name in ("lava", "water"):
+                        print(f"[TUN2] step={self.step} 前方是 {name} → 不挖，转分支",
+                              flush=True)
+                        self.tun_adv_stuck, self.tun_adv_pos = 0, None
+                        self.tun_v2_stage = "BRANCH"
+                        return list(NOOP)
+                    self.tun_adv_clears += 1
+                    if self.tun_adv_clears > TUN_ADV_CLEARS_MAX:
+                        print(f"[TUN2] step={self.step} 前方清了 "
+                              f"{TUN_ADV_CLEARS_MAX} 次仍走不过去 → 停手", flush=True)
+                        self.tun_v2_stage = None
+                        self.mark_dig_failed()
+                        return list(NOOP)
+                    blk = cur if (cur is not None and name not in NO_HIT) else u
+                    self.tun_block = (int(blk[0]), int(blk[1]), int(blk[2]))
+                    self.tun_lower = (int(blk[0]), int(blk[1]) - 1, int(blk[2]))
+                    self.tun_mine = 0
+                    self.tun_block_gone = 0
+                    # [我] 2026-11-18：要清的是沙土类 → 先换泥土（省镐耐久），清完再换回
+                    self.tun_swap = (name in TUN_GRAVEL) and (
+                        self.slot_of(observation, TUN_SWAP_ITEM) is not None)
+                    print(f"[TUN2] step={self.step} 前进被挡（{self.tun_adv_stuck} 步没挪动，"
+                          f"准心={name}@{dist}，第 {self.tun_adv_clears} 次清路）"
+                          f" → 开始破坏头格 {self.tun_block}"
+                          f"{'（先换泥土再挖，省镐耐久）' if self.tun_swap else ''}", flush=True)
+                    self.tun_v2_stage = "SWAP_OUT" if self.tun_swap else "REBLOCK_U"
+                    if self.tun_swap:
+                        return list(NOOP)
+                    return [0, 0, 0, 12, 12, 3, 0, 0]
                 return list(FORWARD)
             # 到位 → 记账、进入下一格
             self.tun_path.append((int(math.floor(px)), int(math.floor(pz))))
@@ -1915,9 +2021,74 @@ class Agent:
             self.tun_block = None
             self.tun_branch_i = 0
             self.tun_target = None
+            self.tun_adv_stuck, self.tun_adv_pos = 0, None
+            self.tun_adv_clears = 0
             print(f"[TUN2] step={self.step} 进入 ({(int(math.floor(px)))},"
                   f"{(int(math.floor(pz)))}) 第 {len(self.tun_path)} 格", flush=True)
             self.tun_v2_stage = "LEVEL"
+            return list(NOOP)
+
+        # ---- 5b · 清路①：破坏挡路的「头格」，直到准心稳定不再命中它 ----
+        if self.tun_v2_stage == "SWAP_OUT":
+            # 换成杂物再挖沙土类（镐破沙砾不加速但照样扣耐久）
+            slot = self.slot_of(observation, TUN_SWAP_ITEM)
+            if slot is not None and self.equipped_name(observation) != TUN_SWAP_ITEM:
+                print(f"[TUN2] step={self.step} 换手 {self.equipped_name(observation)} → "
+                      f"{TUN_SWAP_ITEM} slot={slot}（省镐耐久）", flush=True)
+                return [0, 0, 0, 12, 12, 5, 0, slot]
+            self.tun_v2_stage = "REBLOCK_U"
+            return list(NOOP)
+
+        if self.tun_v2_stage == "REBLOCK_U":
+            if cur == self.tun_block:
+                self.tun_block_gone = 0
+                if self.tun_mine < TUN_MINE_MAX:
+                    self.tun_mine += 1
+                    return [0, 0, 0, 12, 12, 3, 0, 0]
+            else:
+                # 准心已经不在这一格 → 还要连续看几步确认「稳定」
+                self.tun_block_gone += 1
+                if self.tun_block_gone < TUN_STABLE:
+                    return list(NOOP)
+            print(f"[TUN2] step={self.step} 头格 {self.tun_block} 已稳定不存在"
+                  f"（{self.tun_mine} 步，准心={cur}）→ 破坏脚格 {self.tun_lower}",
+                  flush=True)
+            self.tun_mine, self.tun_block_gone = 0, 0
+            self.tun_v2_stage = "REBLOCK_L"
+            return list(NOOP)
+
+        # ---- 5c · 清路②：破坏「脚格」（同样要准心稳定不命中），完事交给 FLOOR ----
+        if self.tun_v2_stage == "REBLOCK_L":
+            yb, pb = EnvPerception.aim_at(observation, *self.tun_lower)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur == self.tun_lower:
+                self.tun_block_gone = 0
+                if self.tun_mine < TUN_MINE_MAX:
+                    self.tun_mine += 1
+                    return [0, 0, 0, 12, 12, 3, 0, 0]
+            else:
+                self.tun_block_gone += 1
+                if self.tun_block_gone < TUN_STABLE:
+                    return list(NOOP)
+            print(f"[TUN2] step={self.step} 脚格 {self.tun_lower} 已稳定不存在"
+                  f"（{self.tun_mine} 步）→ 核对地板决定前进还是转", flush=True)
+            self.tun_mine, self.tun_block_gone = 0, 0
+            self.tun_adv_stuck, self.tun_adv_pos = 0, None
+            if self.tun_swap:
+                # 清完沙土了 → 换回镐再去核对地板/前进
+                self.tun_swap = False
+                self.tun_v2_stage = "SWAP_BACK"
+                return list(NOOP)
+            self.tun_v2_stage = "FLOOR"      # 复用既有地板核对：通过→前进，不通过→分支转向
+            return list(NOOP)
+
+        # ---- 5d · 清路完事：换回最好的镐 ----
+        if self.tun_v2_stage == "SWAP_BACK":
+            act = self.ensure_pickaxe(observation)
+            if act is not None:
+                return act
+            self.tun_v2_stage = "FLOOR"
             return list(NOOP)
 
         # ---- 6 · 分支循环：先回平视，再按 (+90 右, −180 左, −90 再来路) 依次试 ----
@@ -2012,7 +2183,10 @@ class Agent:
                       6: ("FRONT", 0),
                       1: ("LEFT", 1), 2: ("LEFT", 0),
                       3: ("RIGHT", 1), 4: ("RIGHT", 0),
-                      7: ("UP", 0), 8: ("DOWN", 0)}
+                      7: ("DOWN", 0), 8: ("FRONT", 1)}
+    # 2026-11-18 修：删掉「头上」之后扫描位整体前移 —— 7 号现在是「脚下」(DOWN)，
+    # 8 号是「回平视」（= 正平那次读数的重复）。原来表里 7=UP、8=DOWN 是旧的，
+    # 会把「脚下矿」当成「头上」直接跳过。
 
     def _vein_init(self):
         self.vein = None
@@ -2201,6 +2375,28 @@ class Agent:
                   flush=True)
             return self._vein_pending_or_done(observation, "有坠落风险，这一段停手")
 
+        # ---- b.0 · 地板矿：先退出这一格，再挖它（[我] 2026-11-18）----
+        if v["stage"] == "FLOOR_RETREAT":
+            tx, tz = v.get("retreat_to") or (cx, cz)
+            if (cx, cz) != (tx, tz):
+                if v["moves"] < 20:
+                    v["moves"] += 1
+                    act = self._walk_to_xz(observation, tx + 0.5, tz + 0.5)
+                    if act is not None:
+                        return act
+                else:
+                    print(f"[VEIN] step={self.step} 退不出这一格（{v['moves']} 步）"
+                          f" → 直接挖地板矿", flush=True)
+            v["moves"] = 0
+            c = v["floor_target"]
+            nx, nz = c[0] - cx, c[2] - cz
+            v["u"] = ((1 if nx > 0 else -1, 0) if nx else (0, 1 if nz > 0 else -1))
+            v["target"], v["rule"] = c, "FRONT"
+            v["post"] = "UND"
+            v["stage"], v["aim"] = "MINE", 0
+            print(f"[VEIN] step={self.step} 已退到 ({cx},{cz}) → 挖地板矿 {c}", flush=True)
+            return list(NOOP)
+
         # ---- b.1 · 地板铁矿挖掉后：核它正下方一格是不是实心 ----
         if v["stage"] == "UND":
             ox, oy, oz = v["target"]
@@ -2294,12 +2490,13 @@ class Agent:
                     else:
                         u = tuple(self.tun_hdir)
                     if kind == "floor":
-                        # 地板铁矿：先破坏之，再核它下面那一格（UND 阶段）
-                        v["target"], v["u"], v["rule"] = c, u, "FRONT"
-                        v["post"] = "UND"
-                        v["stage"], v["aim"], v["moves"] = "MINE", 0, 0
-                        print(f"[VEIN] step={self.step} b 命中地板铁矿 {c}"
-                              f" → 先破坏，再核它下方", flush=True)
+                        # [我] 2026-11-18：地板矿（正下方那格）先**退出一格**再挖，
+                        # 挖完核它正下方是否实心（UND），通过了再走进去把它捡起来。
+                        v["floor_target"] = c
+                        v["retreat_to"] = (cx - v["u"][0], cz - v["u"][1])
+                        v["stage"], v["aim"] = "FLOOR_RETREAT", 0
+                        print(f"[VEIN] step={self.step} b 命中地板矿 {c} → 先退一格再挖",
+                              flush=True)
                         return list(NOOP)
                     if v.get("skip_approach"):
                         v.pop("skip_approach", None)
@@ -2425,10 +2622,19 @@ class Agent:
             print(f"[VEIN] step={self.step} 放置没生效（熔炉还在背包）→ 换下一个面",
                   flush=True)
 
-        # ---- 1 · 收尾站位：先进矿格把掉落物捡了 → 退到 (目标列 − u) → 再放 ----
-        # [我] 2026-11-17：掉落物是实体，留在目标格里会让熔炉放不下去
-        # （客户端 checkNoEntityCollision 挡住），所以必须先走进去捡、再退出来。
+        # ---- 1 · 收尾站位 ----
+        # 例外（[我] 2026-11-18）：最后一块矿在「地板层/脚下层」（t[1] < 脚底那一层）→
+        # 熔炉不能放矿格（会凹进地板下，高度差 2.12 > 5·sin21.9°=1.86，环境永远认不出），
+        # 改走 CAP_LOW：居中 → 平视 → 对齐轴 → 破坏面前那格 → 把熔炉放进去。
         if v["stage"] == "CAP":
+            if t[1] < y0:
+                print(f"[VEIN] step={self.step} 最后一块矿在地板层 {t} → 熔炉改放"
+                      f"「面前的格」（不塞进矿格）", flush=True)
+                self.smelt_skip_preplace = True     # 例外路径：熔完再在原格放工作台
+                v["stage"], v["aim"] = "CAP_LOW", 0
+                return list(NOOP)
+
+            # ---- 原设计：走进矿格捡掉落物 → 退到 (目标列 − u) → 再放 ----
             tx, tz = t[0], t[2]
             ux, uz = v["u"]
             # ① 走进矿格那一列，把掉落物吃掉
@@ -2461,8 +2667,39 @@ class Agent:
                         return act
                 print(f"[VEIN] step={self.step} 站位规范化：人在 ({cx},{cz})、"
                       f"目标格 ({tx},{tz})、u={v['u']} → 放熔炉", flush=True)
-            self.pair_cycle_done = self.pair_cycle_done if False else self.pair_cycle_done
             v["stage"], v["aim"] = "CAP_PLACE", 0
+            return list(NOOP)
+
+        # ---- 1x · 例外收尾：居中 → 平视 → 对齐轴 → 破坏面前的格 → 放熔炉 ----
+        if v["stage"] == "CAP_LOW":
+            if v.get("cap_ctr", 0) < 12:
+                move = self._tun_center_move(observation, cx + 0.5, cz + 0.5)
+                if move is not None:
+                    v["cap_ctr"] = v.get("cap_ctr", 0) + 1
+                    return move
+            yaw_now = observation["orientation"]["yaw"]
+            snap = (round(yaw_now / 90.0) * 90.0) % 360
+            act = self._tun_face(observation, snap, 0.0)
+            if act is not None:
+                return act
+            dx, dz = self.tun_hdir
+            front = (cx + dx, y0 + 1, cz + dz)
+            yb, pb = EnvPerception.aim_at(observation, *front)
+            if (yb != 0 or pb != 12) and v["aim"] < 12:
+                v["aim"] += 1
+                return self.aim(yb, pb)
+            v["aim"] = 0
+            if cur == front and name not in (None, "lava", "water") and name not in NO_HIT:
+                v["cap_mine"] = v.get("cap_mine", 0) + 1
+                if v["cap_mine"] > 200:
+                    return self._vein_done("面前那格打不掉")
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            if v.get("cap_mine"):
+                print(f"[VEIN] step={self.step} 面前那格已挖开（{v['cap_mine']} 步）"
+                      f" → 把熔炉放进去 {front}", flush=True)
+                v["cap_cell"] = front
+                v["stage"], v["aim"], v["face_i"] = "CAP_PLACE", 0, 0
+                return list(NOOP)
             return list(NOOP)
 
         # ---- 1b · 兜底：退不出空腔 → 居中 + 平视 + 破坏正前方那一格 → 熔炉放进那格 ----
@@ -3073,9 +3310,10 @@ class Agent:
         return ((not has_pick)
                 or (inv.get("stone_pickaxe", 0) < 1 and cob >= STONE_NEED)
                 or (inv.get("furnace", 0) < 1 and cob >= FURNACE_NEED)
-                # [我] 2026-11-17：第二把石镐也是 3x3 配方，必须把工作台算进来，
+                # [我] 2026-11-18：第二把石镐也是 3x3 配方，必须把工作台算进来，
                 # 否则 next_craft 想合第二把镐却没有台子 -> craft 连败、规划死循环
-                or (inv.get("stone_pickaxe", 0) < STONE_PICKS_WANTED
+                # 判据用「累计获得」：累计已够 2 把就不再要求台子。
+                or (self.picks_peak < STONE_PICKS_WANTED
                     and cob >= STONE_NEED))
 
     def next_craft(self, observation):
@@ -3152,7 +3390,9 @@ class Agent:
             return ("craft", "stick")
 
         # 3) 石镐 ×2（每把 3 圆石，不够就返回 None 交给 DIG）
-        if inv.get("stone_pickaxe", 0) < STONE_PICKS_WANTED:
+        # [我] 2026-11-18：按「累计获得」判（含开局预设那把），磨坏一把不再补；
+        # 但一把都不剩时必须能再合（否则没法干活）。
+        if self.picks_peak < STONE_PICKS_WANTED or inv.get("stone_pickaxe", 0) < 1:
             if sticks < 2:
                 if planks < 2:
                     return ("craft", "planks") if logs > 0 else None
@@ -3233,9 +3473,32 @@ class Agent:
             yb, pb = EnvPerception.aim_at(observation, *self.table_pos)
             if yb != 0 or pb != 12:
                 print(f"[CRAFT] step={self.step} 合 {name} 前先对准工作台 "
-                      f"{self.table_pos}（yaw{'%+d' % yb} 俯仰{'%+d' % (pb - 12)}）", flush=True)
+                      f"{self.table_pos}（yaw{'%+d' % yb} 俯仰{'%+d' % pb - 12}）", flush=True)
                 self.craft_wait = 0
                 return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+            # [我] 2026-11-18：**只在这种几何下才额外低头** ——
+            # 工作台正好在熔炉「正下方」（同列、y 相差 1）。此时瞄格子中心会被上方熔炉
+            # 擦着挡住（边界高度 53.08 vs 台子顶 53.00，差 0.08），必须压低到 60° 才进得去。
+            # 其它情况（例如工作台放熔炉上方）一律不改行为。
+            if (self.furnace_pos is not None
+                    and self.table_pos[0] == self.furnace_pos[0]
+                    and self.table_pos[2] == self.furnace_pos[2]
+                    and self.table_pos[1] == self.furnace_pos[1] - 1):
+                cur_hit = (observation.get("crosshair_hit") or {})
+                hit_cell = (cur_hit.get("traced_block_x"), cur_hit.get("traced_block_y"),
+                            cur_hit.get("traced_block_z"))
+                hit_ok = (hit_cell == tuple(self.table_pos)
+                          and cur_hit.get("block_name") == "crafting_table")
+                if hit_ok:
+                    self.table_aim_extra = 0
+                elif self.table_aim_extra < 3:
+                    self.table_aim_extra += 1
+                    print(f"[CRAFT] step={self.step} 台子在熔炉正下方、瞄中心被熔炉挡住 "
+                          f"→ 再低头 15°（第 {self.table_aim_extra}/3 次）", flush=True)
+                    self.craft_wait = 0
+                    return [0, 0, 0, 13, 12, 0, 0, 0]
+            else:
+                self.table_aim_extra = 0
 
         if name != self.craft_target:
             self.craft_target, self.craft_tries = name, 0
@@ -3725,6 +3988,326 @@ class Agent:
             return (col2, int(b1[1]), int(math.floor(pz)))
         return (int(math.floor(px)), int(b1[1]), col2)
 
+    # ==================================================================
+    # ⓪ SITE：PAIR 前置保障（[我] 2026-11-18 口述算法，2026-11-18 [AI] 实现）
+    #
+    #   ① 在当前格居中（x、z 都到 0.5）→ ② 平视 → ③ 朝向摆到 90° 倍数（按轴对齐）
+    #   ④ 从当前朝向起「顺时针」依次试 4 个方向（前/右/后/左），每个方向查两格：
+    #        · 头层那格（脚下 +1 层）
+    #        · 脚层那格（脚下那层）
+    #      两格必须都能站（空腔或可打掉的无碰撞方块），且「两格再往下一格」是实心
+    #      （那格就是将来要挖的第二格；没有地板就没有第二格 → 舍弃该方向）
+    #   ⑤ 第一个满足的方向定下来 → 把两格定为（本列地面 + 邻列地面）→ 走到交界 → ALIGN
+    #
+    #   为什么居中 + 平视 + 按轴对齐：这样射线目标点纯由坐标算出，角度不用试凑。
+    #   实测几何：眼高 1.62、居中时到邻列面 0.5 —— 头层用近水平射线（约 7°）就打得准；
+    #   脚层从正面打不进去（正面 0.5 米处高度 1.06 仍属头层），必须走「顶面」进入，
+    #   所以直接瞄「地板那格」（俯角约 65°）：射线先穿脚层、再落到地板，
+    #   一次读数同时判出「脚层是不是实心」和「地板是不是实心」。
+    # ==================================================================
+    @staticmethod
+    def site_dir_of(yaw):
+        """朝向 → 水平格方向单位向量（只取 4 个轴向之一）。"""
+        rad = math.radians(yaw)
+        return int(round(-math.sin(rad))), int(round(math.cos(rad)))
+
+    @staticmethod
+    def site_hit_cell(cur):
+        """准心实际命中的格坐标；没命中返回 None（只信 traced_block，不信估算）。"""
+        if not cur or cur[0] is None:
+            return None
+        try:
+            return (int(cur[0]), int(cur[1]), int(cur[2]))
+        except (TypeError, ValueError):
+            return None
+
+    def site_move(self, observation, axis, sign):
+        """沿世界轴（0=x / 1=z）按 sign（+1 / −1）移动一步：能前进就前进，否则横移。"""
+        yaw = math.radians(observation["orientation"]["yaw"])
+        fx, fz = -math.sin(yaw), math.cos(yaw)      # 前向单位向量
+        rx, rz = -math.cos(yaw), -math.sin(yaw)     # 右手单位向量
+        wx, wz = (1.0, 0.0) if axis == 0 else (0.0, 1.0)
+        dot_f = wx * fx + wz * fz
+        dot_r = wx * rx + wz * rz
+        if abs(dot_f) >= abs(dot_r):
+            return [1 if sign * dot_f > 0 else 2, 0, 0, 12, 12, 0, 0, 0]
+        return [0, 2 if sign * dot_r > 0 else 1, 0, 12, 12, 0, 0, 0]
+
+    def site_next(self):
+        """这个方向不行 → 顺时针换下一个。"""
+        self.site_k += 1
+        self.site_clears = 0
+        self.site_stage = "FACE"
+        return list(NOOP)
+
+    def site_dispatch(self):
+        """调度下一个要试的方向：先顺时针扫 4 个，再回头清树叶；都没有就原地重测。
+
+        [我] 2026-11-18 定：某方向上读到的实体方块「仅为树叶」时不算否决 ——
+        4 个方向全部走完后，按读取顺序回头把树叶打掉、再查那一侧的两格与地板，
+        满足就选它；一旦有方向成立，后面的候选不再尝试。
+        """
+        if not self.site_leaf_mode:
+            if self.site_k < 4:
+                self.site_stage = "FACE"
+                return list(NOOP)
+            if self.site_leaf:
+                self.site_leaf_mode, self.site_leaf_i = True, 0
+                self.site_k = self.site_leaf[0][0]
+                self.site_clears = 0
+                print(f"[PAIR] step={self.step} SITE 4 个方向扫完：有 {len(self.site_leaf)} 个"
+                      f"方向只被树叶挡着 {[d for _, d in self.site_leaf]} → 按顺序回头清树叶",
+                      flush=True)
+                self.site_stage = "FACE"
+                return list(NOOP)
+            return self.site_rescan()
+        # ---- 树叶复查模式：换下一个候选 ----
+        self.site_leaf_i += 1
+        if self.site_leaf_i < len(self.site_leaf):
+            self.site_k = self.site_leaf[self.site_leaf_i][0]
+            self.site_clears = 0
+            self.site_stage = "FACE"
+            print(f"[PAIR] step={self.step} SITE 换下一个树叶方向 "
+                  f"({self.site_leaf_i + 1}/{len(self.site_leaf)})", flush=True)
+            return list(NOOP)
+        print(f"[PAIR] step={self.step} SITE 树叶方向全部清完仍不合适", flush=True)
+        return self.site_rescan()
+
+    def site_rescan(self):
+        """没有任何方向可用 → 回 CENTER 重测（[我] 要求兜底后面再补，这里绝不硬挖）。"""
+        self.site_rounds += 1
+        self.site_k, self.site_clears = 0, 0
+        self.site_leaf, self.site_leaf_i, self.site_leaf_mode = [], 0, False
+        self.site_stage = "CENTER"
+        print(f"[PAIR] step={self.step} SITE 无可用方向（第 {self.site_rounds} 轮）"
+              f"→ 原地重测（兜底待补）", flush=True)
+        return list(NOOP)
+
+    def site_give_up(self):
+        """当前方向不行：扫描期记一个顺序位；树叶复查期换下一个候选。"""
+        if not self.site_leaf_mode:
+            self.site_k += 1
+        self.site_clears = 0
+        return self.site_dispatch()
+
+    def site_note_leaf(self, cell):
+        """该方向的「那两格」里是树叶：扫描期入队，复查期打掉它再看。
+
+        [我] 2026-11-18：只处理那两格内的树叶；更远处的树叶不算挡路。
+        """
+        if not self.site_leaf_mode:
+            if not any(k == self.site_k for k, _ in self.site_leaf):
+                self.site_leaf.append((self.site_k, self.site_dir))
+            print(f"[PAIR] step={self.step} SITE {self.site_dir} 命中的是树叶 {cell}"
+                  f" → 先记下（第 {len(self.site_leaf)} 个候选），接着扫下一个方向",
+                  flush=True)
+            return self.site_give_up()
+        if self.site_clears < SITE_MAX_CLEAR:
+            self.site_clears += 1
+            self.site_clear, self.site_stage = cell, "CLEAR"
+            print(f"[PAIR] step={self.step} SITE 回头清树叶 {cell}"
+                  f"（本方向第 {self.site_clears}/{SITE_MAX_CLEAR} 块）", flush=True)
+            return list(NOOP)
+        print(f"[PAIR] step={self.step} SITE {self.site_dir} 树叶清了 {self.site_clears} 块"
+              f"还没通 → 放弃这个方向", flush=True)
+        return self.site_give_up()
+
+    def site_choose(self, cx, cz):
+        """选中方向：定两格、定基准朝向、定要站上去的交界。"""
+        dx, dz = self.site_dir
+        axis = 0 if dx != 0 else 1
+        base = (cx + 0.5) if axis == 0 else (cz + 0.5)
+        self.site_boundary = base + 0.5 * (dx if axis == 0 else dz)
+        # 基准朝向必须垂直交界轴（pair_axes 靠 base_yaw 反推前向轴 / 横向轴）
+        self.site_base_yaw = 0.0 if axis == 0 else 90.0
+        print(f"[PAIR] step={self.step} SITE 选中方向 {self.site_dir}："
+              f"两格 = {(cx, self.site_floor[1], cz)}（脚下）+ {self.site_floor}（邻列地面）"
+              f" → 走到交界 {self.site_boundary:.2f}", flush=True)
+        self.site_stage = "MOVE"
+
+    def site_step(self, observation):
+        """SITE 状态机：返回动作；返回 None = 站好了，交回 ALIGN。"""
+        px, py, pz = observation["position"]
+        y0 = int(math.floor(py + 0.05))
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        cur = self.site_hit_cell((hit.get("traced_block_x"), hit.get("traced_block_y"),
+                                  hit.get("traced_block_z")))
+        yaw = observation["orientation"]["yaw"]
+
+        # ---------- ① 在当前格居中 ----------
+        if self.site_stage == "CENTER":
+            ex = 0.5 - (px - math.floor(px))
+            ez = 0.5 - (pz - math.floor(pz))
+            if abs(ex) <= SITE_CENTER_TOL and abs(ez) <= SITE_CENTER_TOL:
+                print(f"[PAIR] step={self.step} SITE 已居中"
+                      f"（{px - math.floor(px):.2f}, {pz - math.floor(pz):.2f}）→ 平视",
+                      flush=True)
+                self.site_stage = "PITCH"
+                return list(NOOP)
+            if abs(ex) >= abs(ez):
+                return self.site_move(observation, 0, 1 if ex > 0 else -1)
+            return self.site_move(observation, 1, 1 if ez > 0 else -1)
+
+        # ---------- ② 平视 ----------
+        if self.site_stage == "PITCH":
+            pb = self.pitch_action(observation, 0)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            self.site_stage = "YAW"
+            return list(NOOP)
+
+        # ---------- ③ 按轴对齐（yaw 摆到最近的 90° 倍数）----------
+        if self.site_stage == "YAW":
+            snap = (round(yaw / 90.0) * 90.0) % 360
+            dyaw = (snap - yaw + 540) % 360 - 180
+            if abs(dyaw) > SITE_YAW_TOL:
+                return self.turn(int(round(dyaw / 15)))
+            self.site_yaw = snap
+            self.site_k, self.site_stage = 0, "FACE"
+            print(f"[PAIR] step={self.step} SITE 轴对齐 yaw={snap:.0f}°"
+                  f" → 顺时针试 4 个方向（前/右/后/左）", flush=True)
+            return list(NOOP)
+
+        # ---------- ④ 转向当前要试的方向，并算出这个方向的三个格 ----------
+        if self.site_stage == "FACE":
+            want = (self.site_yaw + 90 * self.site_k) % 360
+            dyaw = (want - yaw + 540) % 360 - 180
+            if abs(dyaw) > SITE_YAW_TOL:
+                return self.turn(int(round(dyaw / 15)))
+            dx, dz = self.site_dir_of(want)
+            self.site_dir = (dx, dz)
+            self.site_head = (cx + dx, y0 + 1, cz + dz)
+            self.site_feet = (cx + dx, y0, cz + dz)
+            self.site_floor = (cx + dx, y0 - 1, cz + dz)
+            self.site_stage = "HEAD"
+            return list(NOOP)
+
+        # ---------- ⑤ 读「头层」那格 ----------
+        if self.site_stage == "HEAD":
+            yb, pb = EnvPerception.aim_at(observation, *self.site_head)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur == self.site_head and name not in NO_HIT:
+                if name in LEAVES:
+                    return self.site_note_leaf(self.site_head)
+                if name in SITE_NOSOLID and self.site_clears < SITE_MAX_CLEAR:
+                    print(f"[PAIR] step={self.step} SITE {self.site_dir} 头层是非实体 "
+                          f"{name}{self.site_head} → 打掉", flush=True)
+                    self.site_clears += 1
+                    self.site_clear, self.site_stage = self.site_head, "CLEAR"
+                    return list(NOOP)
+                print(f"[PAIR] step={self.step} SITE {self.site_dir} 头层实心 "
+                      f"{name}{self.site_head} → 舍弃该方向", flush=True)
+                return self.site_give_up()
+            print(f"[PAIR] step={self.step} SITE {self.site_dir} "
+                  f"头层空（准心={cur} {name}）→ 查脚层与地板", flush=True)
+            self.site_stage = "FEET"
+            return list(NOOP)
+
+        # ---------- ⑥ 读「脚层 + 地板」：瞄地板中心，一次拿两个结论 ----------
+        if self.site_stage == "FEET":
+            yb, pb = EnvPerception.aim_at(observation, *self.site_floor)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            # [我] 2026-11-18 更正：只有「那两格里面」存在的树叶才算树叶挡路；
+            # 射线在更远处（邻格之外）扫到的树叶一律不管，按原来的规矩判空/实心。
+            if (cur == self.site_feet or cur == self.site_head) and name in LEAVES:
+                return self.site_note_leaf(cur)
+            if cur == self.site_feet and name not in NO_HIT:
+                if name in SITE_NOSOLID and self.site_clears < SITE_MAX_CLEAR:
+                    print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层是非实体 "
+                          f"{name}{self.site_feet} → 打掉", flush=True)
+                    self.site_clears += 1
+                    self.site_clear, self.site_stage = self.site_feet, "CLEAR"
+                    return list(NOOP)
+                print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层实心 "
+                      f"{name}{self.site_feet} → 舍弃该方向", flush=True)
+                return self.site_give_up()
+            if cur == self.site_floor and name not in NO_HIT:
+                print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层空 + 地板实心 "
+                      f"{name}{self.site_floor} → 这个方向可以", flush=True)
+                self.site_choose(cx, cz)
+                return list(NOOP)
+            print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层/地板都没打到实心"
+                  f"（准心={cur} {name}）→ 下方没地板，舍弃该方向", flush=True)
+            return self.site_give_up()
+
+        # ---------- ⑦ 打掉挡在路上的非实体方块 ----------
+        if self.site_stage == "CLEAR":
+            yb, pb = EnvPerception.aim_at(observation, *self.site_clear)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur == self.site_clear and name not in NO_HIT:
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            print(f"[PAIR] step={self.step} SITE 非实体 {self.site_clear} 已清 → 重读该方向",
+                  flush=True)
+            self.site_stage = "HEAD"
+            return list(NOOP)
+
+        # ---------- ⑧ 朝选中的那一侧走到交界 ----------
+        if self.site_stage == "MOVE":
+            axis = 0 if self.site_dir[0] != 0 else 1
+            coord = px if axis == 0 else pz
+            err = self.site_boundary - coord
+            if abs(err) <= SITE_MOVE_TOL:
+                print(f"[PAIR] step={self.step} SITE 已站到交界"
+                      f"（{'x' if axis == 0 else 'z'}={coord:.2f}，偏差 {err:+.2f}）→ 交 ALIGN",
+                      flush=True)
+                self.site_stage = "DONE"
+                return None
+            return self.site_move(observation, axis, 1 if err > 0 else -1)
+
+        return None
+
+    # ==================================================================
+    # 交接三步：PAIR（两格交界）→ 水平矿道（单列中心）（[我] 2026-11-18 定）
+    #
+    #   ① HANDOFF_C：横移回 floor(x)/floor(z) 那一格的中心
+    #      —— 跨两列的人必须先落回单列，矿道的「前方一格」才算得对。
+    #   ② HANDOFF_P：平视（俯仰 90° → 0°）
+    #   ③ HANDOFF_Y：朝向吸附到最近的 90° 倍数（保持正负，即与交界线平行的那个轴）
+    #   都完成返回 None，由 dig_pair 切到 TUNNEL。
+    # ==================================================================
+    def pair_handoff(self, observation):
+        px, py, pz = observation["position"]
+        if self.pair_stage == "HANDOFF_C":
+            tx, tz = math.floor(px) + 0.5, math.floor(pz) + 0.5
+            ex, ez = tx - px, tz - pz
+            if abs(ex) <= PAIR_HANDOFF_TOL and abs(ez) <= PAIR_HANDOFF_TOL:
+                print(f"[PAIR] 交接① 已回到格中心 ({px:.2f}, {pz:.2f}) "
+                      f"= ({tx:.1f}, {tz:.1f})", flush=True)
+                self.pair_stage = "HANDOFF_P"
+                return list(NOOP)
+            if self.handoff_try >= PAIR_HANDOFF_MAX:
+                print(f"[PAIR] 交接① 挪了 {self.handoff_try} 步仍有残差 "
+                      f"({ex:+.2f},{ez:+.2f}) → 带残差进矿道", flush=True)
+                self.pair_stage = "HANDOFF_P"
+                return list(NOOP)
+            self.handoff_try += 1
+            if abs(ex) >= abs(ez):
+                return self.site_move(observation, 0, 1 if ex > 0 else -1)
+            return self.site_move(observation, 1, 1 if ez > 0 else -1)
+
+        if self.pair_stage == "HANDOFF_P":
+            pb = self.pitch_action(observation, 0)
+            if pb != 12:
+                return [0, 0, 0, pb, 12, 0, 0, 0]
+            self.pair_stage = "HANDOFF_Y"
+            return list(NOOP)
+
+        if self.pair_stage == "HANDOFF_Y":
+            yaw = observation["orientation"]["yaw"]
+            snap = (round(yaw / 90.0) * 90.0) % 360
+            dyaw = (snap - yaw + 540) % 360 - 180
+            if abs(dyaw) > SITE_YAW_TOL:
+                return self.turn(int(round(dyaw / 15)))
+            print(f"[PAIR] 交接②③ 平视完成、朝向对齐 {snap:.0f}°（与交界线平行的轴）",
+                  flush=True)
+            return None
+        return None
+
     def dig_pair(self, observation):
         hit = observation.get("crosshair_hit") or {}
         name, dist = hit.get("block_name"), hit.get("block_distance")
@@ -3740,9 +4323,27 @@ class Agent:
             self.dig_probe = 1
             self.dig_steps = 0
             self.dig_y0 = y
-            self.pair_stage = "ALIGN"
+            self.pair_stage = "SITE"
             self.pair_align = 0
             self.pair_align_rounds = 0
+            self.handoff_try = 0         # 交接①「回到格中心」已挪几步
+            # ---- SITE：找一块「能自由横移的 2 格空腔」再对齐（[我] 2026-11-18）----
+            self.site_stage = "CENTER"   # CENTER→PITCH→YAW→FACE→HEAD→FEET→MOVE
+            self.site_yaw = 0.0          # 轴对齐后的基准朝向（90° 的倍数）
+            self.site_k = 0              # 顺时针第几个方向（0 前 / 1 右 / 2 后 / 3 左）
+            self.site_dir = (0, 0)       # 选中的方向单位向量（轴向）
+            self.site_head = None        # 该方向「头层」那格
+            self.site_feet = None        # 该方向「脚层」那格
+            self.site_floor = None       # 该方向「两格再往下一格」= 要挖的第二格
+            self.site_clear = None       # 正在打掉的无碰撞方块
+            self.site_clears = 0         # 本方向已清掉几块
+            self.site_boundary = 0.0     # 要站上去的交界坐标（交界轴的绝对坐标）
+            self.site_base_yaw = 0.0     # 交给 ALIGN 的基准朝向（垂直交界轴）
+            self.site_rounds = 0         # 4 方向全败的轮数（兜底待补）
+            # [我] 2026-11-18：某方向只被树叶挡着时先记下来，4 个方向扫完再回头清
+            self.site_leaf = []          # 树叶候选：[(方向序号, 方向向量)]，按读取顺序
+            self.site_leaf_i = 0         # 复查到第几个候选
+            self.site_leaf_mode = False  # True = 正在「回头清树叶」阶段
             self.pair_side = 1
             self.pair_mine = 0
             self.pair_wait = 0
@@ -3761,14 +4362,26 @@ class Agent:
                   f"列={self.pair_col(observation)} 手持={self.equipped_name(observation)}",
                   flush=True)
 
-        # ---- 退出条件 ----
-        # 铁器档：已经降到目标深度就收手，交给水平矿道（⑥）
+        # ---- 到达目标深度：先做「交接三步」再进矿道（[我] 2026-11-18 定）----
+        # 为什么必须有：PAIR 结束时人**按要求停在两格交界上**（身体跨两列），
+        # 而水平矿道的前提是「人站在某一列的正中，floor() 就是唯一那一列」。
+        # 衔接不统一 → 矿道只挖一侧那列、另一侧还站着墙 → 前进被挡（实测烧了 6046 步）。
+        # 交接三步：① 横移回 floor() 那格中心 ② 平视 ③ 朝向吸附到最近的 90° 倍数
+        #          （保持正负方向不变 —— 该轴即「与交界线平行」那一轴）
         if y <= PAIR_TARGET_Y:
-            self.iron_done = True
-            self.iron_ready = True
-            print(f"[PAIR] 到达目标深度 y={y:.2f}（目标 {PAIR_TARGET_Y}）→ 转水平矿道",
-                  flush=True)
-            self.tun_stage = None
+            if self.pair_stage not in PAIR_HANDOFF:
+                self.iron_done = True
+                self.iron_ready = True
+                print(f"[PAIR] 到达目标深度 y={y:.2f}（目标 {PAIR_TARGET_Y}）→ 先做交接三步",
+                      flush=True)
+                self.tun_stage = None
+                self.handoff_try = 0
+                self.pair_stage = "HANDOFF_C"
+                return list(NOOP)
+            act = self.pair_handoff(observation)
+            if act is not None:
+                return act
+            print(f"[PAIR] 交接完成 → 转水平矿道", flush=True)
             self.phase = "TUNNEL"
             return list(NOOP)
         # [我] 2026-11-17：只在「整轮刚跑完、人还跨在两格中央」时才允许退出 PAIR
@@ -3790,6 +4403,16 @@ class Agent:
             return act_equip
         if self.best_pickaxe(observation)[1] is None:
             self.phase = "CRAFT"
+            return list(NOOP)
+
+        # ================== ⓪ SITE：先站进「可自由横移的 2 格空腔」==================
+        if self.pair_stage == "SITE":
+            act = self.site_step(observation)
+            if act is not None:
+                return act
+            self.pair_base_yaw = self.site_base_yaw
+            self.pair_stage, self.pair_align = "ALIGN", 0
+            self.pair_align_rounds = 0
             return list(NOOP)
 
         # ================== ① ALIGN：站到两格交界 ==================
@@ -4253,15 +4876,25 @@ class Agent:
                 return act if act is not None else list(NOOP)
             print(f"[SMELT] step={self.step} 已对准熔炉 {tgt}", flush=True)
             # 工作台还在背包 → 先放它（否则会被当燃料烧掉）；已放好就直接熔炼
-            if self.slot_of(observation, "crafting_table") is not None:
+            if self.slot_of(observation, "crafting_table") is not None \
+                    and SMELT_PREPLACE_TABLE and not self.smelt_skip_preplace:
                 print(f"[SMELT] step={self.step} 先把工作台放好再熔炼", flush=True)
                 self.smelt_stage, self.smelt_try = "TABLE_PRE", 0
+                # 工作台落点状态机（[我] 2026-11-18）：熔炉占矿格，台子放空腔另一格
+                self.tblpre_i, self.tblpre_face = 0, 0
+                self.tblpre_aim, self.tblpre_pending = 0, False
+                self.tblpre_dig, self.tblpre_mine = None, 0
             else:
                 self.smelt_stage, self.smelt_try = "ORDER", 0
             return list(NOOP)
 
-        # ---- 1d · FINDTABLE：工作台离开背包后用准心实测它落在哪一格 ----
-        # （[我] 2026-11-17：放置的目标格是按坐标猜的，实测会偏一格；只信准心）
+        # ---- 1c2 · TABLE_PRE：把工作台放进空腔的另一格（原先没有实现 → 会死转）----
+        if self.smelt_stage == "TABLE_PRE":
+            act = self._smelt_table_pre(observation, cur, name, tgt)
+            if act is not None:
+                return act
+
+        # ---- 1d · FINDTABLE：工作台离开背包后用准心实测它落在哪一格 ----        # （[我] 2026-11-17：放置的目标格是按坐标猜的，实测会偏一格；只信准心）
         if self.smelt_stage == "FINDTABLE":
             if cur[0] is not None and name == "crafting_table":
                 self.table_at = tuple(cur)
@@ -4436,11 +5069,27 @@ class Agent:
             if inv.get("stick", 0) < 2:
                 return self._smelt_give_up("木棍不足，无法合成铁镐")
             if self.table_at is not None:
-                yb, pb = EnvPerception.aim_at(observation, *self.table_at)
-                if yb != 0 or pb != 12:
-                    return self.aim(yb, pb)
+                # [我] 2026-11-18：台子在熔炉正下方时，瞄中心会被上方熔炉擦挡 →
+                # 用「绝对角度 + 压低偏移」逐步压低，且每步都保持住（不被拉回中心）。
+                low_ok = (self.furnace_pos is not None
+                          and self.table_at[0] == self.furnace_pos[0]
+                          and self.table_at[2] == self.furnace_pos[2]
+                          and self.table_at[1] == self.furnace_pos[1] - 1)
+                act = self._aim_at_cell_offset(
+                    observation, self.table_at,
+                    self.table_aim_extra if low_ok else 0)
+                if act is not None:
+                    return act
+                if cur == self.table_at and name == "crafting_table":
+                    self.table_aim_extra = 0
                 # 只信准心实测：必须真的命中工作台才算「环境认这张台」
                 if cur != self.table_at or name != "crafting_table":
+                    if low_ok and self.table_aim_extra < 6:
+                        self.table_aim_extra += 1
+                        print(f"[SMELT] step={self.step} 合铁镐前瞄不准工作台"
+                              f"（准心={name}{cur}）→ 压低 15°（第 "
+                              f"{self.table_aim_extra}/6 档）", flush=True)
+                        return list(NOOP)
                     self.smelt_try += 1
                     if self.smelt_try > 20:
                         return self._smelt_give_up(
@@ -4533,6 +5182,140 @@ class Agent:
         print(f"[SMELT] step={self.step} {why} → 熔炼段结束，回 S0", flush=True)
         self.smelt_stage = "DONE"
         self.phase = "S0"
+        return list(NOOP)
+
+    # ==================================================================
+    # 熔炼前「把工作台放进空腔另一格」（[我] 2026-11-18 定；原先是空状态会死转）
+    #
+    #   PAIR/矿脉留下的是一段有空腔的坑道：熔炉占「矿格」，
+    #   工作台就放「空腔的另一格」—— 候选顺序：熔炉正上方 → 熔炉正下方。
+    #   两格都放不进（比如熔炉是 CAP_NICHE 挖进墙里的）→ 兜底：
+    #   破坏熔炉正下方那一格，再把工作台放进刚挖出来的那一格。
+    #   全都失败 → 放弃熔炼段（打日志，绝不空转）。
+    # ==================================================================
+    def _aim_at_cell_offset(self, observation, cell, low_bins=0):
+        """对准某一格；low_bins>0 时**整体压低** low_bins×15°（并保持住）。
+
+        [我] 2026-11-18：为什么需要它 —— 目标格的格子中心方向常被上方方块擦挡
+        （实测边界高度 53.08 vs 台子顶 53.00，差 0.08）。直接用 aim_at 会把俯仰
+        拉回中心，所以"再低头一档"永远累计不上、来回震荡。这里按**绝对目标角**算，
+        每步都把俯仰维持在"中心角 + 偏移"上。
+        返回动作；None = 已经对准（调用方自己去读准心）。
+        """
+        px, py, pz = observation["position"]
+        eye = py + EYE_H
+        bx, by, bz = cell
+        dx, dz = (bx + 0.5) - px, (bz + 0.5) - pz
+        horiz = max(0.3, math.hypot(dx, dz))
+        want_yaw = math.degrees(math.atan2(-dx, dz)) % 360
+        base_pitch = math.degrees(math.atan2(eye - (by + 0.5), horiz))
+        want_pitch = min(90.0, base_pitch + 15.0 * int(low_bins))
+        cur = observation["orientation"]
+        dyaw = (want_yaw - cur["yaw"] + 540) % 360 - 180
+        yb = 0 if abs(dyaw) <= 7 else max(-12, min(12, int(round(dyaw / 15))))
+        pb = self.pitch_action(observation, want_pitch)
+        if yb == 0 and pb == 12:
+            return None
+        return self.aim(yb, pb)
+
+    def _smelt_table_pre(self, observation, cur, name, tgt):
+        if tgt is None:
+            return self._smelt_give_up("不知道熔炉在哪一格，工作台没处放")
+        slot = self.slot_of(observation, "crafting_table")
+
+        # 放置结果核对：工作台从背包消失 = 放成功了（一贯判据）
+        if self.tblpre_pending:
+            self.tblpre_pending = False
+            if slot is None:
+                print(f"[SMELT] step={self.step} 工作台已放下（背包已无）→ 实测它落在哪格",
+                      flush=True)
+                self.smelt_stage, self.smelt_try = "FINDTABLE", 0
+                return list(NOOP)
+            print(f"[SMELT] step={self.step} 放置没生效 → 换下一个面", flush=True)
+            self.tblpre_face += 1
+            self.tblpre_aim = 0
+
+        if slot is None:                     # 背包里已经没有台子 → 直接去找
+            self.smelt_stage, self.smelt_try = "FINDTABLE", 0
+            return list(NOOP)
+
+        # ---- 兜底挖格：破坏熔炉正下方那一格，让它成为工作台落点 ----
+        # [我] 2026-11-18 修：判据必须和破矿脉一致 —— 先瞄到位、真打过、
+        # 且准心**连续 2 步**不再是这一格，才算挖开（原来"cur != 格"就当天已挖开，
+        # 结果石头还在就宣布成功，白跑一局）。
+        if self.tblpre_dig is not None:
+            cell = self.tblpre_dig
+            act = self._aim_at_cell_offset(observation, cell,
+                                           getattr(self, "tblpre_aimlow", 0))
+            if act is not None:
+                return act
+            if cur == cell:
+                self.tblpre_gone = 0
+                if self.tblpre_mine < 200:
+                    self.tblpre_mine += 1
+                    return [0, 0, 0, 12, 12, 3, 0, 0]
+                return self._smelt_give_up(f"兜底格 {cell} 打不掉")
+            # 瞄到位了但准心还是打在别的方块上（多半是上方熔炉挡住）→ 再压低 15°
+            if self.tblpre_mine == 0 and getattr(self, "tblpre_aimlow", 0) < 6:
+                self.tblpre_aimlow = getattr(self, "tblpre_aimlow", 0) + 1
+                print(f"[SMELT] step={self.step} 兜底格 {cell} 被上方方块挡住 → "
+                      f"压低 15°（第 {self.tblpre_aimlow}/6 档）", flush=True)
+                return list(NOOP)
+            self.tblpre_gone = getattr(self, "tblpre_gone", 0) + 1
+            if self.tblpre_mine == 0 or self.tblpre_gone < TUN_STABLE:
+                return list(NOOP)          # 没打过 / 还没稳定 → 再看一步
+            print(f"[SMELT] step={self.step} 兜底格 {cell} 已挖开（{self.tblpre_mine} 步）"
+                  f" → 把工作台放进去", flush=True)
+            self.tblpre_mine, self.tblpre_gone = 0, 0
+            self.tblpre_aimlow = 0
+            self.tblpre_cands = [cell]
+            self.tblpre_i, self.tblpre_face, self.tblpre_aim = 0, 0, 0
+            self.tblpre_dig = None
+
+        fx, fy, fz = tgt
+        body = self.body_cells(observation)
+        if not getattr(self, "tblpre_cands", None):
+            cands = [(fx, fy + 1, fz), (fx, fy - 1, fz)]
+            self.tblpre_cands = [c for c in cands if c not in body]
+            self.tblpre_i, self.tblpre_face, self.tblpre_aim = 0, 0, 0
+        cands = self.tblpre_cands
+        if not cands:
+            return self._smelt_give_up("熔炉上下两格都被自己身体占着，工作台放不进去")
+        if self.tblpre_i >= len(cands):
+            # 主路两个候选都失败 → 兜底：挖熔炉正下方一格再放（只做一次）
+            if getattr(self, "tblpre_dug", False):
+                return self._smelt_give_up("工作台放不进空腔（上/下都试过）")
+            self.tblpre_dug = True
+            self.tblpre_dig = (fx, fy - 1, fz)
+            self.tblpre_cands = None
+            print(f"[SMELT] step={self.step} 上/下两格都放不进 → 兜底：破坏熔炉正下方 "
+                  f"{(fx, fy - 1, fz)} 再放", flush=True)
+            return list(NOOP)
+
+        cand = cands[self.tblpre_i]
+        faces = [f for f, _n in self.place_face_order(observation, cand)]
+        while self.tblpre_face < len(faces):
+            f = faces[self.tblpre_face]
+            yb, pb = EnvPerception.aim_at(observation, *f)
+            if (yb != 0 or pb != 12) and self.tblpre_aim < 10:
+                self.tblpre_aim += 1
+                return self.aim(yb, pb)
+            self.tblpre_aim = 0
+            if cur != f or name in NOT_PLACE_ON or name in (None, "lava", "water"):
+                self.tblpre_face += 1
+                continue
+            nrm = self.hit_face_normal(observation, f)
+            land = None if nrm is None else (f[0] + nrm[0], f[1] + nrm[1], f[2] + nrm[2])
+            if land != cand:
+                self.tblpre_face += 1
+                continue
+            print(f"[SMELT] step={self.step} 瞄 {name}{f}（法线 {nrm}）→ 工作台必落 {cand}",
+                  flush=True)
+            self.tblpre_pending = True
+            return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+
+        self.tblpre_i += 1
+        self.tblpre_face, self.tblpre_aim = 0, 0
         return list(NOOP)
 
     # ======================================================================
@@ -4764,8 +5547,13 @@ class Agent:
                 return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
             if name == "crafting_table":
                 self.tbl_break += 1
-                if self.tbl_break > 80:
-                    print(f"[TABLE] step={self.step} 工作台打不破 → 放弃拆卸", flush=True)
+                if self.tbl_break > TBL_BREAK_MAX:
+                    # [我] 2026-11-18：工作台必须回收 —— 真的打不破时，
+                    # 「身边有台子」的标记也必须清掉（原来保持 True，
+                    # 导致后面 60 格地下一直以为有台子、合成连败）。
+                    print(f"[TABLE] step={self.step} 工作台打不破（{self.tbl_break} 步）"
+                          f"→ 放弃拆卸，但清掉「有台子」标记", flush=True)
+                    self.placed_table = False
                     self.tbl_stage, self.tbl_a = None, None
                     self.need_teardown = False
                     self.phase = "PAIR"
