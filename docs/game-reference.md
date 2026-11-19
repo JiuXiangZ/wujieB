@@ -30,7 +30,7 @@
 会多给一个 `voxels` 字段（`ObservationFromGrid`），**一次性返回长方体范围内每格的方块名**，
 用来做环境标定（矿密度、按 Y 分层统计）比单射线强得多。
 **注意命名不同**：体素用带空格的 `iron ore` / `coal ore` / `grass block`，准心用下划线 `iron_ore`。
-脚本实例：`run/ore_probe.py`、`run/ore_cells.py`。
+脚本实例：`probes/ore_probe.py`、`probes/ore_cells.py`。
 
 两条**已实测**的补充（2026-10-20，见 §8）：
 - **pitch=0 时准心是「眼高 1.62 米处的水平射线」**：脚前 1 格台阶**打不到**（射线从台阶顶掠过，会命中 5 米外的地面）→ **不能用准心判断「前方是不是墙」**。
@@ -301,7 +301,7 @@
 
 ### 15.1 本机体素实测（2026-11-18，seed 44，绕开"只靠准心单射线"）
 
-用 Malmo `ObservationFromGrid`（`use_voxel=True`，脚本 `run/ore_probe.py` / `run/ore_cells.py`）
+用 Malmo `ObservationFromGrid`（`use_voxel=True`，脚本 `probes/ore_probe.py` / `probes/ore_cells.py`）
 读出生点邻域 **33×32×33 = 34848 格**：
 
 | 项 | 实测 |

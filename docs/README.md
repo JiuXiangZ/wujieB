@@ -141,8 +141,8 @@ RETREAT 平视 + 居中，沿来路退 3 格（不足退到底）→ 再从 +90�
   - 新增实验场景（`agent/exp-craft/`）：`scenes-dig3.json`（下挖 3 种子）、`scenes-table.json`（工作台事务）、`scenes-table2.json`（放→合成→拆→复位）、`scenes-halffull.json`（挖矿→工作台→石镐/熔炉，后半段隔离验证）
   - 零成本自检台（`probes/`）：`selfcheck_pair.py`（假世界验证下挖状态机）、`selfcheck_table.py`（假世界验证放/拆事务）—— 不开 Docker、不调模型，几秒出结果
    - 本阶段新增的自检台：`probes/selfcheck_site.py`（选址 8 用例）、`probes/selfcheck_handoff.py`（PAIR→矿道交接 2 用例）、`probes/selfcheck_rules.py`（石镐累计口径 / 扫描基准 / 拆卸配额 / 卡住自愈 / 沙砾换手 / TABLE_PRE 共 6 组）
-   - 环境标定脚本：`run/ore_probe.py`（体素读世界、按 Y 统计矿种密度）、`run/ore_cells.py`（导出全部矿方块坐标供离线比对）
-   - 铁器全链路场景：`run/scenes-smelt-iron.json`（预设背包、目标 `iron_pickaxe`、12000 步）
+   - 环境标定脚本：`probes/ore_probe.py`（体素读世界、按 Y 统计矿种密度）、`probes/ore_cells.py`（导出全部矿方块坐标供离线比对）
+   - 铁器全链路场景：`agent/exp-craft/scenes-smelt-iron.json`（预设背包、目标 `iron_pickaxe`、12000 步）
 - **`agent.py` 结构**：`configure` 读配置 → `reset` 初始化 → `act(observation)` 被框架**每一步**调用；每 `model_interval` 步问一次模型，中间步沿用上次动作并把一次生效项（转向、craft / equip / place / drop / destroy）归零
 - **动作合法性**：8 个整数，`limits=[3,3,4,25,25,8,244,36]`；当前采用**不合法直接抛错**（与官方示例一致），暂不加兜底
 - **成本实测**：第③步单局 10 次调用 ≈ 4.9k token；带图比不带图每次多约 200 token

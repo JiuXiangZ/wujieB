@@ -1,0 +1,25 @@
+[
+  {
+    "id": "smelt-iron-44",
+    "label": "离线检验：预设背包（原木→木板→木棍→工作台→木镐→石镐→熔炉）→ PAIR 下挖到 y=52 → 交接三步 → 水平矿道找铁矿 → 熔炉 → 熔 3 锭 → 铁镐（火把不做终点）· seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 12000,
+    "goals": ["iron_pickaxe"],
+    "objective_labels": ["合成出铁镐（本局终点）"],
+    "initial_inventory": [
+      { "slot": 0, "name": "log", "variant": 0, "quantity": 1 },
+      { "slot": 1, "name": "planks", "variant": 0, "quantity": 2 },
+      { "slot": 2, "name": "stick", "variant": 0, "quantity": 4 },
+      { "slot": 3, "name": "crafting_table", "variant": 0, "quantity": 1 },
+      { "slot": 4, "name": "wooden_pickaxe", "variant": 0, "quantity": 1 },
+      { "slot": 5, "name": "stone_pickaxe", "variant": 0, "quantity": 1 },
+      { "slot": 6, "name": "furnace", "variant": 0, "quantity": 1 }
+    ],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]

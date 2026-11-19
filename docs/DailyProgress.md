@@ -810,7 +810,7 @@ git -c http.proxy=http://127.0.0.1:8899 push
 ## 2026-11-18（矿道收尾 → 熔炼 → 铁镐：首次全链路打通）
 
 > 本节全部 [AI] 代跑：离线 `--network none`、**0 次模型调用 / 0 token**；
-> 场景 `run/scenes-smelt-iron.json`（预设背包，目标 `iron_pickaxe`，`max_steps=12000`）。
+> 场景 `agent/exp-craft/scenes-smelt-iron.json`（预设背包，目标 `iron_pickaxe`，`max_steps=12000`）。
 
 ### 修掉的 7 处缺陷（[AI] 实现，[我] 定方案）
 
@@ -837,7 +837,7 @@ git -c http.proxy=http://127.0.0.1:8899 push
 - 删掉后扫描位序号前移，槽位表同步修正：`7 = DOWN（脚下）`、`8 = FRONT（回平视，正平的重复读数）`
   —— 原来 7=UP / 8=DOWN 是旧表，会把"脚下矿"当成"头上"直接跳过。
 
-### 体素诊断：查清"5 局 0 铁"（[AI]，脚本 `run/ore_probe.py`、`run/ore_cells.py`）
+### 体素诊断：查清"5 局 0 铁"（[AI]，脚本 `probes/ore_probe.py`、`probes/ore_cells.py`）
 
 - 出生点邻域 33×32×33 = 34848 格内：**铁 226 块（0.65%/格）、煤 387 块（1.11%）**，约 33 窝；金/红石/青金/钻石/绿宝石全 0。
 - 按 Y 分层（每层 1089 格）：`y=52 → 铁 0`、`y=53 → 4`、`y=54 → 8`、`y=47 → 15`、`y=35 → 17`。
