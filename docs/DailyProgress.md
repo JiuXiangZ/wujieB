@@ -722,7 +722,7 @@ git -c http.proxy=http://127.0.0.1:8899 push
 ## 2026-11-17（矿脉收尾 → 熔炼 → 铁镐 + 火把）
 
 > 本节所有 Docker 运行均由 [AI] 代跑，`--network none`、0 次模型调用；
-> 场景为 `run/scenes-smelt-a.json`（预设背包）与 `run/scenes-full-iron.json`（空背包）。
+> 场景为 `agent/exp-craft/scenes-smelt-a.json`（预设背包）与 `agent/exp-craft/scenes-full-iron.json`（空背包）。
 
 ### 收尾判据改口径（[AI] 实现，[我] 口述）
 - `VEIN_NEED` 从「本地数够 3 块」改成「背包 `iron_ore ≥ 3`」；本地计数只留日志。

@@ -1,0 +1,25 @@
+[
+  {
+    "id": "smelt-a-44",
+    "label": "A 口径：背包顺序贴近真实流程（原木→木板→木棍→工作台→木镐→石镐）→ 挖 3 铁矿 → 熔炉 → 微操排序熔炼 → 铁镐 → 木炭 → 火把 · seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 12000,
+    "goals": ["torch"],
+    "objective_labels": ["拿到火把（覆盖铁镐+木炭+火把全链）"],
+    "initial_inventory": [
+      { "slot": 0, "name": "log", "variant": 0, "quantity": 1 },
+      { "slot": 1, "name": "planks", "variant": 0, "quantity": 2 },
+      { "slot": 2, "name": "stick", "variant": 0, "quantity": 4 },
+      { "slot": 3, "name": "crafting_table", "variant": 0, "quantity": 1 },
+      { "slot": 4, "name": "wooden_pickaxe", "variant": 0, "quantity": 1 },
+      { "slot": 5, "name": "stone_pickaxe", "variant": 0, "quantity": 1 },
+      { "slot": 6, "name": "furnace", "variant": 0, "quantity": 1 }
+    ],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]

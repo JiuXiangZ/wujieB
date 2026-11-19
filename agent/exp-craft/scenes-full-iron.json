@@ -1,0 +1,17 @@
+[
+  {
+    "id": "full-iron-44",
+    "label": "空背包全流程：砍树(5原木)→12木棍→2石镐+熔炉(14圆石)→PAIR下挖→3铁矿→熔炉→熔3锭→火把门→铁镐 · seed 44",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 14000,
+    "goals": ["iron_pickaxe"],
+    "objective_labels": ["合成出铁镐（全流程终点）"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  }
+]
