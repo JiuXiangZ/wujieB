@@ -196,6 +196,15 @@
 
 **已知局限**：`1.30` **无法区分**「连续台阶」与「1 格台阶 + 紧贴其后的 2 格墙」—— 两者读数相同。**无需在入口区分**：跳一次后重新进入受阻判定即可。
 
+**一格台阶在眼高射线下"看不见"（2026-11-29 实测，run96）**
+- 眼高 1.62、平视时，1 格台阶的上沿在视线之下 → 射线**越过台阶**打到 3 米外的坡面。
+- `run/tree6000-out96/world-60zslz0_/steps.jsonl`：3174 个"发了移动却不动"的拍里，`none_in_range`（真打空）**只有 6 拍**；`grass_block` **2095 拍**，距离**中位 3.30 米**。
+- 因此**不能用"准心是否打空"判断有没有台阶**；有效判据是"连续几拍发移动却没位移"。
+
+**攻击方块的可用距离上限取 3.5 米（2026-11-29 实测，run98）**
+- 超过 ~3.5 米时连续攻击无进展：`run/tree6000-out98/world-zqu45rlm` 里对 7.37 米外的 `leaves` 连按 4206 拍（整局 70%）无变化。
+- 判据建议：攻击前校验"准心命中的是**目标那一格**、且距离 ≤3.5"。
+
 ---
 
 ## 11 · 合成 / 装备 / 放置 / 熔炼（动作接口与配方）
@@ -376,8 +385,15 @@ wsl -d docker-desktop -- netstat -tlnp | Select-String 8899
 docker run --rm --platform linux/amd64 --entrypoint python3 streetartist/uestc-minecraft-controller -c "import socket;s=socket.socket();s.settimeout(3);s.connect(('172.28.95.253',8899));print('OPEN');s.close()"
 ```
 
-### 17.3 跑一局的完整命令
+### 17.2b 代理会静默死（2026-11-29 实测）
+- 现象：`docker ps` 显示 `dsh-proxy` 为 `Up`，但 8899 **已不再监听**；容器内所有模型调用返回 **502** → 一局作废
+  （`run/tree6000-out103/world-h5m383fb`，549 步，`termination = accounting_error`）。
+- 代理日志证据：`[proxy] CONNECT api.deepseek.com:443` → `[proxy] error: timed out` →
+  `socket.timeout`（`proxy.py:34` 未捕获，处理线程被打死）。
+- 判据：必须在**容器里**验证连通性；Windows 本机 `Test-NetConnection 127.0.0.1:8899` 恒为 False（Docker Desktop 的 host 网络在 VM 内），**不能当判据**。
+- 处置：`docker restart dsh-proxy`，再用容器内 `urlopen` 验证 200，然后才开跑。
 
+### 17.3 跑一局的完整命令
 ```powershell
 $root = "E:\Competition\AI edgeless cup\B"
 $key  = ((Get-Content (Join-Path $root ".env") | Where-Object {$_ -like 'DS_API_KEY=*'}) -split '=',2)[1].Trim()
@@ -539,8 +555,34 @@ docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap
 - 拿到 `iron_pickaxe` 即本局结束：评测 `pdf_scoring.complete_step` 抛 `ValueError: episode already finished`。
 - 因此火把支线必须**在合铁镐之前**完成。
 
+### 19.8 放置面与雪原维度（2026-11-29 实测）
+- 雪原里 `snow`（雪块：实体、**可**作放置面）与 `snow_layer`（雪层：**不可**作放置面）是**两个不同名字**；
+  证据：`run/tree6000-out101/world-dv_we3xw` 的 `[TABLE] 对准 b 的地面 snow@1.73 …` 行。
+- 瞄「地面块**几何中心**」放置会从**朝向玩家的那个侧面**进入 → 落点 = 玩家自己占的格子 → 环境拒绝
+  （日志 `放置没生效（工作台还在背包）`，连试 3 次后「本局不再放工作台」）。
+  正解：瞄「**顶面中心**」（法线朝上）或按「落点 + 命中面」反推该瞄哪一面。
+
 > §13 修正一条：PAIR 的支撑关系是「**挖掉任意一列不会掉，两列都挖空才落一层**」；一旦中途离开交界（合成/放台/脱困/被推），人落进 1 格宽井、横向被夹住，对齐残差会恒停在 ±0.30（实测 `world-1by27ina` 223 次、`world-zanyfzmp` 643 次）。
 
 - `crosshair_hit.block_name = "none_in_range"` 表示**射线没打到任何方块**（此时 `traced_block_*` 为 `null`）。证据：`run/tree6000-out86/world-sgkqso7p/evidence/1/steps.jsonl` 第 60–63 行。
 - 动作数组**多一个元素会被整步丢弃**（9 个整数 → 记无效动作）。证据：同批局 invalid 2286（9 元素）→ 1（改 8 元素）。
 - 徒手对 `wood` 连按 `[5]=3` 60 拍**未观察到破坏**（准心确认在 wood 上）。证据：`run/tree6000-out86/world-sgkqso7p/evidence/1/steps.jsonl`；原因未明，仅记录现象。
+
+---
+
+## 20 · 模型行为实测（探针，2026-11-29）
+
+> 方法：本地构造与真机一致的决策提示词，配**真机回放截图**（`replay.gif` 取帧、320×200、JPEG 90），
+> 用真模型各问 3 次；两条提示词之间**只差待测的那一句**。
+
+| 告知内容 | 模型选择（3 次） | 结论 |
+|---|---|---|
+| （对照）不告知任何危险 | `{"id":0}` ×3（前进一格） | 干净画面下它默认一直前进 |
+| 「本次必须避开的坐标：·(9,20) 水 0.7 格　·(9,21) 坠落 1.6 格」 | 左转90° / 前进+跳 / 左转90° | **有效**：3/3 都不再往前走 |
+| 「⚠ 你被挡住了（上一组位移 0.00 格）」 | 真机 148 次决策仍全选 0 | **无效**：需要它自己推理的判断不做 |
+| 「⚠ 刚才往那边走卡住了：连续 9 拍一点没动、而且那个方向有危险」 | 左转30° / 后退一格 / 右转30° | **有效**：3/3 都换向 |
+
+**可迁移的判据**：把「能直接看懂的事实（哪里有水 / 哪里会卡住）+ 坐标」写成文字告诉模型，它会照做；
+把「需要它从位移反推的结论（你被挡住了）」交给它，它不做 —— 后者应在本地判掉。
+
+**另据 4 局统计**：537 次决策里模型只选过 **1 次**转向动作，其余全是「前进一格」。

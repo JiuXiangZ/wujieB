@@ -405,6 +405,23 @@ class EnvPerception:
         return (cx + int(round(fx)), int(math.floor(cy + g)) - 1, cz + int(round(fz)))
 
     @staticmethod
+    def aim_at_point(observation, tx, ty, tz):
+        """对准任意一个**三维点**（不是格子中心）需要的 (yaw_bins, pitch_bins)。
+        [我] 2026-11-29 新增：放置时瞄"地面格的顶面中心"用它 —— 保证射线从顶面进去。"""
+        px, py, pz = observation["position"]
+        eye = py + EYE_H
+        dx = float(tx) - px
+        dz = float(tz) - pz
+        horiz = math.hypot(dx, dz)
+        want_yaw = math.degrees(math.atan2(-dx, dz)) % 360
+        want_pitch = math.degrees(math.atan2(eye - float(ty), max(0.3, horiz)))
+        cur = observation["orientation"]
+        dyaw = (want_yaw - cur["yaw"] + 540) % 360 - 180
+        yb = max(-12, min(12, int(round(dyaw / 15))))
+        pb = max(0, min(24, 12 + int(round((want_pitch - cur["pitch"]) / 15))))
+        return yb, pb
+
+    @staticmethod
     def aim_at(observation, bx, by, bz):
         """由目标格坐标算出对准它需要的 (yaw_bins, pitch_bins)。"""
         px, py, pz = observation["position"]
@@ -3917,6 +3934,26 @@ class Agent:
         if self.done:
             return list(NOOP)
 
+        # 【新的独立树阶段 TREE_V3】完全接管树阶段：A/B/C 三模块，不碰旧状态机
+        # [我] 2026-11-29 定：这段**必须放在看门狗之前** ——
+        #   不然"连续 40 步没动"时老机器会抢走那一拍、强制转向，绕过树阶段。
+        # 本拍抛异常 → 直接结束树阶段交回后面流程，不许空转到步数耗尽。
+        if self.tree_v3 is not None and not getattr(self.tree_v3, "finished", False):
+            try:
+                _a3 = self.tree_v3.step(observation)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                self._t3_errors = getattr(self, "_t3_errors", 0) + 1
+                print(f"[TREE3] 本拍异常（累计 {self._t3_errors} 次）→ 树阶段直接结束，交回后续流程",
+                      flush=True)
+                _a3 = None
+            if _a3 is not None:
+                return _a3
+            # 返回 None = 树阶段结束（正常完成：原木够了；或上面因异常结束）
+            self.tree_v3.finished = True
+            print("[TREE3] 树阶段结束 → 交回后续合成流程", flush=True)
+
         # ---- 看门狗：防「静默黑洞」 ----
         # 症状（seed 42 实测）：准心指着木头、对准量算出来是 0，某个阶段就一直发 NOOP，
         # 位置不动、日志一行不打，剩下 3292 步全废。这里用「动作与位置都没变」做通用检测：
@@ -3948,19 +3985,7 @@ class Agent:
             self.wood_cool_until = 0
             self.attack, self.reaim = 0, 0
             return list(self.turn(2))
-        # 【新的独立树阶段 TREE_V3】完全接管树阶段：A/B/C 三模块，不碰旧状态机
-        if self.tree_v3 is not None and not getattr(self.tree_v3, "finished", False):
-            try:
-                _a3 = self.tree_v3.step(observation)
-            except Exception:
-                import traceback
-                traceback.print_exc()
-                _a3 = None
-            if _a3 is not None:
-                return _a3
-            # 返回 None = 树阶段结束（原木够了）→ 落下到后面的合成流程
-            self.tree_v3.finished = True
-            print("[TREE3] 树阶段结束 → 交回后续合成流程", flush=True)
+        # （TREE_V3 的接管段已上移到看门狗之前：[我] 2026-11-29）
 
         # T12 · 树阶段重写流水线（开关关 = None，这一整块跳过，行为与旧版完全一致）
         if self.tree_v2 is not None and not self.tree_v2.finished:
@@ -8856,14 +8881,23 @@ class Agent:
                     print(f"[TABLE] step={self.step} b 格 {b_same} 不是空的（{name}）"
                           f"→ 先挖空它", flush=True)
                 return [0, 0, 0, 12, 12, 3, 0, 0]
-            yb, pb = EnvPerception.aim_at(observation, *tgt)
-            if yb != 0 or pb != 12:
-                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
-            if cur != tgt:
+            # [我] 2026-11-29 定：**放置统一用"落点 + 命中面"这套**（plan_place_target），
+            #   不再"瞄地面块中心、只要准心是那块地面就放"——
+            #   从人眼往地面块中心瞄，射线常从**朝向自己那个侧面**进，
+            #   法线指向人 → 落点 = 自己站的格子 → 环境拒绝 → "工作台还在背包"。
+            target = b_same                    # 工作台要出现的那一格 = b 格地面上方
+            face, ok = self.plan_place_target(observation, target, cur, name)
+            if not ok:
+                # 还没对准"能落进 target 的那一面"→ 瞄「地面上方那一格的顶面中心」
+                # （从斜上方往下打，法线朝上，落点必然是 target）
+                yb, pb = EnvPerception.aim_at_point(
+                    observation, tgt[0] + 0.5, tgt[1] + 1.0, tgt[2] + 0.5)
+                if yb != 0 or pb != 12:
+                    return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
                 self.tbl_tries += 1
                 if self.tbl_tries > 12:
-                    print(f"[TABLE] step={self.step} 对不准 b 的地面（准心={name}@{dist} "
-                          f"目标={tgt}）→ 换一侧再试", flush=True)
+                    print(f"[TABLE] step={self.step} 对不准放置面（准心={name}@{dist} "
+                          f"落点={target}）→ 换一侧再试", flush=True)
                     self.tbl_stage = None
                     self.tbl_a = None
                     self.tbl_tries = 0
@@ -8888,8 +8922,8 @@ class Agent:
             self.tbl_ground = tgt          # 记下「被对准的地面格」，工作台落在它正上方一格
             self.tables_before = inv.get("crafting_table", 0)
             self.place_pending = True
-            print(f"[TABLE] step={self.step} 对准 b 的地面 {name}@{dist:.2f} 目标={tgt} → 放置 "
-                  f"slot={slot}", flush=True)
+            print(f"[TABLE] step={self.step} 已对准放置面 {face}（准心={name}@{dist:.2f}）"
+                  f"→ 落点 {target}，放置 slot={slot}", flush=True)
             return [0, 0, 0, 12, 12, 6, 0, slot]
 
         # ---------- ④ VERIFY：工作台真的从背包消失了才算放好 ----------
