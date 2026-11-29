@@ -1,10 +1,12 @@
-"""零成本自检台 · 2026-11-18 三处修正
+"""零成本自检台 · 2026-11-18 三处修正（2026-11-25 追加第 7 组：矿道内补合成插队）
 
-1. **石镐按「累计获得」判**：开局预设 1 把 + 合成 1 把 = 累计 2 把；
-   之后磨坏一把（手上只剩 1 把）**不应再要求合成**（原来会疯狂补、烧 5100 步）。
+1. **石镐按「累计获得」判**：累计够 `STONE_PICKS_WANTED` 把（2026-11-19 起 = 7 把）；
+   之后磨坏一把**不应再要求合成**（原来会疯狂补、烧 5100 步）。
 2. **扫描基准同步**：分支转向 90° 后进入 LEVEL 时，必须把扫描基准换成当前朝向
    （原来只在矿道初始化记一次，转向后 5 个扫描位整体指错方向）。
 3. **拆工作台配额**：`TBL_BREAK_MAX` 必须 ≥ 工作台硬度折算的 75 tick 且留足余量。
+7. **矿道内补合成插队**（[我] 2026-11-25 定）：到层后靠挖矿道攒圆石，
+   攒够「一次合完」或「手上一把镐都没有」才退出矿道补合成；到层后不许再为凑圆石往深处挖。
 
 用法：python probes/selfcheck_rules.py
 """
@@ -66,28 +68,31 @@ def fresh():
 
 def main():
     ok = True
+    # 参数一律从被测模块里取，避免以后改参数又把这套用例带崩
+    WANT = mod.STONE_PICKS_WANTED
+    STICKS = mod.STICKS_WANTED
 
     # ---------- 1 · 石镐累计口径 ----------
     ag = fresh()
-    base = {"wooden_pickaxe": 1, "stone_pickaxe": 1, "stick": 12,
+    base = {"wooden_pickaxe": 1, "stone_pickaxe": 1, "stick": STICKS,
             "cobblestone": 64, "furnace": 1}
-    # 1a：手上 2 把（累计 2）→ 不该再要石镐
-    ag.act(obs(dict(base, stone_pickaxe=2)))
-    plan = ag.next_craft(obs(dict(base, stone_pickaxe=2)))
+    # 1a：手上 = 目标把数（累计 = 目标）→ 不该再要石镐
+    ag.act(obs(dict(base, stone_pickaxe=WANT)))
+    plan = ag.next_craft(obs(dict(base, stone_pickaxe=WANT)))
     got = plan[1] if plan else None
-    print(f"1a 手上 2 把 → 规划={plan}（峰值={ag.picks_peak}）")
+    print(f"1a 手上 {WANT} 把 → 规划={plan}（峰值={ag.picks_peak}）")
     if got == "stone_pickaxe":
         ok = False
-        print("  ✗ 累计已 2 把，不该再要石镐")
+        print("  ✗ 累计已够目标把数，不该再要石镐")
 
-    # 1b：磨坏一把（手上 1 把，累计仍是 2）→ 仍不该再要石镐
-    ag.act(obs(dict(base, stone_pickaxe=1)))
-    plan = ag.next_craft(obs(dict(base, stone_pickaxe=1)))
+    # 1b：磨坏一把（手上少一把，累计不变）→ 仍不该再要石镐
+    ag.act(obs(dict(base, stone_pickaxe=WANT - 1)))
+    plan = ag.next_craft(obs(dict(base, stone_pickaxe=WANT - 1)))
     got = plan[1] if plan else None
-    print(f"1b 磨坏一把后手上 1 把 → 规划={plan}（峰值={ag.picks_peak}）")
+    print(f"1b 磨坏一把后手上 {WANT - 1} 把 → 规划={plan}（峰值={ag.picks_peak}）")
     if got == "stone_pickaxe":
         ok = False
-        print("  ✗ 累计已 2 把，磨坏一把不该补合成")
+        print("  ✗ 累计已够目标把数，磨坏一把不该补合成")
 
     # 1c：一把都不剩 → 必须允许再合（否则没法干活）。给个「附近有台子」隔离出这条判据。
     ag = fresh()
@@ -104,8 +109,9 @@ def main():
     # ---------- 2 · 扫描基准同步 ----------
     ag = fresh()
     ag.phase = "TUNNEL"
+    ag.tun_craft_off = True         # 本用例只测阶段机，隔离「补合成插队」
     # 石镐排第一 → 假观测里它就是「手持」，免得一直换镐卡住流程
-    inv2 = {"stone_pickaxe": 1, "wooden_pickaxe": 1, "stick": 12,
+    inv2 = {"stone_pickaxe": 1, "wooden_pickaxe": 1, "stick": STICKS,
             "cobblestone": 64, "furnace": 1}
     o = obs(inv2, yaw=180.0)
     ag.tun_v2_stage = None
@@ -130,6 +136,7 @@ def main():
     # ---------- 4 · 前进卡住自愈（方案 A）----------
     ag = fresh()
     ag.phase = "TUNNEL"
+    ag.tun_craft_off = True         # 同上：隔离补合成插队，只测卡住自愈
     pos = (-6.5, 52.0, 244.5)
     head_blk = (-8, 53, 244)      # 挡在正前方的那格（沙砾塌落之类）
     feet_blk = (-8, 52, 244)      # 它下面一格 = 脚格
@@ -182,8 +189,9 @@ def main():
     # ---------- 5 · 清沙砾先换泥土、清完换回镐 ----------
     ag = fresh()
     ag.phase = "TUNNEL"
+    ag.tun_craft_off = True         # 同上：隔离补合成插队，只测换手
     inv3 = {"stone_pickaxe": 1, "wooden_pickaxe": 1, "dirt": 10,
-            "stick": 12, "cobblestone": 64, "furnace": 1}
+            "stick": STICKS, "cobblestone": 64, "furnace": 1}
     held = ["stone_pickaxe"]
 
     def o_swap(hit_cell, pitch=0.0):
@@ -275,6 +283,60 @@ def main():
     if mod.TBL_BREAK_MAX < 150:
         ok = False
         print("  ✗ 配额太小，又会「打不破」")
+
+    # ---------- 7 · 矿道内补合成插队（[我] 2026-11-25 定）----------
+    ag = fresh()
+    ag.phase = "TUNNEL"
+    ag.torch_stage = "DONE"
+    # 7a 安全阀：手上一把镐都没有、圆石只够一把 → 必须退出补
+    o7a = obs({"wooden_pickaxe": 1, "stick": STICKS, "cobblestone": mod.STONE_NEED})
+    due_a = ag.tun_craft_due(o7a)
+    print(f"7a 手上 0 把、圆石 {mod.STONE_NEED} → 插队={due_a}（期望 True）")
+    if not due_a:
+        ok = False
+        print("  ✗ 手上一把镐都没有时没有插队补镐")
+
+    # 7b 批量门槛：累计只有 1 把、且没熔炉 → 要 3×6+8 = 26 块才动手
+    ag2 = fresh()
+    ag2.picks_peak = 1
+    rest = mod.STONE_NEED * (WANT - 1) + mod.FURNACE_NEED
+    inv7b = {"stone_pickaxe": 1, "wooden_pickaxe": 1, "stick": STICKS}
+    due_lo = ag2.tun_craft_due(obs(dict(inv7b, cobblestone=rest - 1)))
+    due_hi = ag2.tun_craft_due(obs(dict(inv7b, cobblestone=rest)))
+    print(f"7b 累计 1 把、门槛 {rest} → 圆石 {rest - 1}={due_lo}（期望 False）"
+          f" / {rest}={due_hi}（期望 True）")
+    if due_lo or not due_hi:
+        ok = False
+        print("  ✗ 批量门槛不对（应攒够「一次合完」才动手）")
+
+    # 7c 已经够了（累计 = 目标、熔炉在手）→ 不该再插队
+    ag3 = fresh()
+    ag3.picks_peak = WANT
+    due_c = ag3.tun_craft_due(obs({"stone_pickaxe": WANT, "furnace": 1, "cobblestone": 999}))
+    print(f"7c 累计 {WANT} 把 + 熔炉在手 → 插队={due_c}（期望 False）")
+    if due_c:
+        ok = False
+        print("  ✗ 3x3 已经没得做了还在插队")
+
+    # 7d 到层后不许再为凑圆石往深处挖（auto_phase 不该给 PAIR）
+    ag4 = fresh()
+    ag4.phase = "TUNNEL"
+    ag4.iron_done = True
+    inv7d = {"stone_pickaxe": 1, "wooden_pickaxe": 1, "stick": STICKS,
+             "cobblestone": 0, "dirt": 4}
+    ap = ag4.auto_phase(obs(inv7d))
+    print(f"7d 已到目标层、一块圆石都没有 → 规划={ap}（期望不是 PAIR）")
+    if ap == "PAIR":
+        ok = False
+        print("  ✗ 到层后仍被「缺圆石」拖去继续深挖")
+    # 7e 对照：还没到层时，缺圆石就该继续下挖（PAIR）
+    ag5 = fresh()
+    ag5.iron_done = False
+    ap5 = ag5.auto_phase(obs(inv7d))
+    print(f"7e 未到目标层、缺圆石 → 规划={ap5}（期望 PAIR）")
+    if ap5 != "PAIR":
+        ok = False
+        print("  ✗ 还没到层时反而没有继续下挖")
 
     print("=" * 60)
     print("全部通过" if ok else "有失败用例")
