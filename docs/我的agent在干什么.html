@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>我的 Agent 每一局到底在干什么（人话版）</title>
+<style>
+:root{
+  --paper:#fbfaf7; --ink:#20242c; --ink2:#4a5260; --mut:#7b8494;
+  --line:#e2ded4; --card:#ffffff; --accent:#8a5a2b; --accent2:#2f6f5e;
+  --warn:#b3402f; --soft:#f3efe6; --tag:#efe6d8;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--paper); color:var(--ink);
+  font:16px/1.75 "Songti SC","Noto Serif SC","Microsoft YaHei",serif;
+}
+header{
+  position:sticky; top:0; z-index:5; background:rgba(251,250,247,.96);
+  border-bottom:2px solid var(--line); padding:14px 22px 10px;
+  backdrop-filter:blur(6px);
+}
+h1{font-size:20px; margin:0 0 4px; letter-spacing:.5px}
+.sub{color:var(--mut); font-size:13px; line-height:1.6}
+.sub b{color:var(--accent)}
+nav{margin-top:8px; display:flex; flex-wrap:wrap; gap:6px}
+nav a{
+  font-size:12.5px; color:var(--ink2); text-decoration:none; background:var(--soft);
+  border:1px solid var(--line); border-radius:20px; padding:2px 11px;
+}
+nav a:hover{background:var(--tag); color:var(--ink)}
+main{padding:20px 22px 90px; max-width:1000px; margin:0 auto}
+h2{
+  font-size:18px; margin:34px 0 12px; padding:0 0 6px;
+  border-bottom:2px solid var(--accent);
+  display:inline-block; letter-spacing:.5px;
+}
+h3{font-size:15.5px; margin:22px 0 8px; color:var(--accent)}
+h4{font-size:14px; margin:16px 0 6px; color:var(--ink2)}
+p{margin:8px 0}
+.lead{background:var(--card); border:1px solid var(--line); border-radius:10px;
+  padding:14px 16px; margin:12px 0 6px; box-shadow:0 1px 0 #00000006}
+.flow{font-size:14.5px; line-height:2.1}
+.arrow{color:var(--accent); font-weight:700; padding:0 4px}
+.chip{display:inline-block; background:var(--soft); border:1px solid var(--line);
+  border-radius:6px; padding:1px 8px; margin:2px 2px; font-size:13.5px; white-space:nowrap}
+.chip b{color:var(--accent2)}
+details{background:var(--card); border:1px solid var(--line); border-radius:10px;
+  margin:10px 0; padding:0 16px 0; box-shadow:0 1px 0 #00000005}
+details[open]{padding-bottom:14px}
+summary{cursor:pointer; padding:11px 0; font-size:15.5px; color:var(--ink);
+  list-style:none; display:flex; gap:10px; align-items:baseline; flex-wrap:wrap}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"▸"; color:var(--accent); font-size:12px}
+details[open]>summary::before{content:"▾"}
+summary .num{
+  font-size:12px; background:var(--accent); color:#fff; border-radius:4px;
+  padding:0 7px; letter-spacing:.5px; flex:0 0 auto;
+}
+summary .who{font-size:12.5px; color:var(--mut)}
+ul.tree{list-style:none; margin:6px 0 6px; padding-left:18px; border-left:1px dashed var(--line)}
+ul.tree>li{margin:5px 0; padding-left:2px}
+ul.tree>li>.k{color:var(--accent2); font-weight:600; margin-right:4px}
+ul.tree ul{list-style:none; margin:4px 0 4px; padding-left:16px; border-left:1px dotted #ddd8cc}
+table{border-collapse:collapse; width:100%; margin:10px 0 16px; font-size:14px;
+  background:var(--card)}
+th,td{border-bottom:1px solid var(--line); padding:7px 10px; text-align:left;
+  vertical-align:top; line-height:1.65}
+th{background:var(--soft); color:var(--ink2); font-weight:600; font-size:13.5px}
+td.n{white-space:nowrap; color:var(--accent2); font-family:ui-monospace,Consolas,monospace}
+.warn{color:var(--warn); font-weight:600}
+.quote{border-left:3px solid var(--tag); padding:2px 0 2px 12px; color:var(--ink2);
+  font-size:14.5px; margin:8px 0}
+.small{font-size:13px; color:var(--mut)}
+.tagline{font-size:12.5px; color:var(--mut); margin-top:4px}
+code{font-family:ui-monospace,Consolas,monospace; font-size:13px; background:var(--soft);
+  padding:0 4px; border-radius:4px; color:#5c4a34}
+hr{border:0; border-top:1px solid var(--line); margin:26px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>我的 Agent 每一局到底在干什么（人话版）</h1>
+  <div class="sub">这一页把 <b>agent/exp-craft/agent.py</b>（5630 行）翻成人话：不出现函数名，术语都用你那套说法
+    （两格交界、同列另一格、背面那格、空腔、收口放熔炉、坠落风险、不挖天花板、七向读数）。
+    每条都能在页面最底下的「源码位置对照」里查回原文，方便你核对。</div>
+  <nav>
+    <a href="#goal">一局的总任务</a>
+    <a href="#stages">十个阶段</a>
+    <a href="#mine">挖矿全流程</a>
+    <a href="#fail">出事怎么办</a>
+    <a href="#nums">关键数字</a>
+    <a href="#linemap">源码位置对照</a>
+  </nav>
+</header>
+
+<main>
+
+<h2 id="goal">一 · 一局的总任务</h2>
+<div class="lead">
+  <div class="flow">
+    <span class="chip">空手开局</span><span class="arrow">→</span>
+    <span class="chip">找树、砍 <b>5</b> 根原木</span><span class="arrow">→</span>
+    <span class="chip">木板 → 木棍 → 工作台 → 木镐</span><span class="arrow">→</span>
+    <span class="chip">挖 <b>14</b> 个圆石</span><span class="arrow">→</span>
+    <span class="chip">石镐 <b>2</b> 把 + 熔炉 <b>1</b> 个</span><span class="arrow">→</span>
+    <span class="chip">两格交界竖井降到 <b>y=52</b></span><span class="arrow">→</span>
+    <span class="chip">平着挖矿道（每格转 7 下找铁）</span><span class="arrow">→</span>
+    <span class="chip">跟矿脉，凑够 <b>3</b> 块铁矿石</span><span class="arrow">→</span>
+    <span class="chip">收口：把熔炉放进最后那块矿的格子</span><span class="arrow">→</span>
+    <span class="chip">熔 <b>3</b> 个铁锭</span><span class="arrow">→</span>
+    <span class="chip">拆熔炉、原地放工作台</span><span class="arrow">→</span>
+    <span class="chip"><b>合出铁镐，本局结束</b></span>
+  </div>
+  <div class="tagline">火把支线插在中间：矿道里一挖到煤就做一根火把插在脚下 —— <b>必须赶在铁镐之前</b>，因为铁镐一到手整局立刻结束，之后一步都跑不到。</div>
+</div>
+
+<div class="lead">
+  <b>它为什么更像一台上发条的机器、而不是"每步问模型"：</b>模型只在两个地方出手 ——
+  ① 开局空手时看截图告诉它"树在哪"；② 卡住了、本地判断不了时，让模型从 12 个固定动作里挑一个。
+  其余找路、对准、砍、合成、下井、找矿、熔炼，全是本地按坐标和背包事实算出来的。
+  这么做是因为：评分看的是<b>步数</b>，模型每一步都问一遍既贵又慢，还会因为答歪把整局带偏。
+</div>
+
+<h2 id="stages">二 · 十个阶段（它遇到什么、干什么、什么时候走）</h2>
+<p class="small">每一步只做一件事；做完下一步先看背包，再决定要不要换阶段。下面每一块就是"一个人话阶段"—— <b>点标题展开</b>（带 ▸ 的都能点）。</p>
+
+<details open>
+<summary><span class="num">阶段 1</span>找树：看截图 + 问模型「树在哪」<span class="who">什么时候进：开局，或者走丢了回来重找</span></summary>
+<ul class="tree">
+  <li><span class="k">先问 4 件事</span>画面里有没有树 · 树干偏画面左边还是右边（−1 到 +1）· 树在上/平/下 · 远中近</li>
+  <li><span class="k">说没树</span>右转 30° 换个方向，同时把视角换一档（仰 30° → 平视 → 低头 20°）接着问</li>
+  <li><span class="k">问了太多次</span>（找树一共最多问 200 次，或撞上全局 300 次上限）→ 不再问模型，改成自己扫：
+    <ul>
+      <li>仰 30° 转一整圈 → 平视转一整圈 → 低头 20° 转一整圈</li>
+      <li>三档都没看见 → 边走边看，走 90 步准心什么都没打到 → 就地再扫一圈</li>
+    </ul>
+  </li>
+  <li><span class="k">看见树</span>把"偏左偏右"换算成一个绝对方位角，然后进阶段 2</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 2</span>朝树走：边走边修方向<span class="who">什么时候进：上一步说"有树"</span></summary>
+<ul class="tree">
+  <li><span class="k">方向差 ≤30°</span>边走边修（走一步的同时顺手转一点）</li>
+  <li><span class="k">方向差 &gt;30°</span>先转身，再走</li>
+  <li><span class="k">走着还要复核</span>每 8~15 步抬头问一次模型；如果这次答复和上次方位差不多（≤12°）就把复核间隔缩短到 15 步，答歪了退回 8 步</li>
+  <li><span class="k">连续两次说"没树"</span>右转 30° 换个方向找</li>
+  <li><span class="k">走太久</span>单次连走 120 步、或这一轮累计 200 步还没摸到树 → 回阶段 1 重新问</li>
+  <li><span class="k">准心搭到树干</span>（6 格内）→ 立刻锁住这块木头，进阶段 3</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 3</span>对准树干：把准心压到木头上<span class="who">什么时候进：锁住一块树干之后</span></summary>
+<ul class="tree">
+  <li><span class="k">够得着</span>准心在木头上、距离 ≤3.5 格 → 直接开砍</li>
+  <li><span class="k">看得见够不着</span>先用坐标算出该转多少度、该抬还是低头，对准了再往前走</li>
+  <li><span class="k">60 步还够不到</span>回阶段 1，并且 40 步内不再锁这一棵（否则会在"找树↔对准"之间每步来回跳，白烧步数）</li>
+  <li><span class="k">都到跟前了却看不见树干</span>原地转一圈找（树叶挡脸就先打掉）</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 4</span>砍：对着树干一直砍，砍够 5 根原木才算完<span class="who">什么时候进：准心压在 3.5 格内的木头上</span></summary>
+<ul class="tree">
+  <li><span class="k">正常砍</span>每步按一下攻击键，同一步还能顺手把俯仰调正</li>
+  <li><span class="k">原木凑到 5 根</span>→ 去合成（阶段 8）</li>
+  <li><span class="k">准心被近处树叶挡住</span>（3 格内）→ 先打树叶，再回来砍</li>
+  <li><span class="k">准心滑开了</span>不重找目标，用刚才记住的坐标重新对准，最多 20 步</li>
+  <li><span class="k">看得见但够不到</span>先往前走（最多 60 步），还不行就放弃这棵树</li>
+  <li><span class="k">砍了 90 步还没断</span>或者准心已经不是木头了 → 去掉落点捡</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 5</span>捡：走到掉落点，等原木进背包<span class="who">什么时候进：一块木头砍下来之后</span></summary>
+<ul class="tree">
+  <li><span class="k">捡到了</span>原木还不到 5 根 → 回去继续找／继续砍</li>
+  <li><span class="k">离掉落点 1.2 格内</span>原地站着等（掉落物要人靠近才进包）</li>
+  <li><span class="k">40 步还没捡到</span>放弃，回去继续找树（绝不追着一个够不到的点无限走）</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 6</span>三个小补丁：清树叶 / 削台阶 / 起跳</summary>
+<ul class="tree">
+  <li><span class="k">清树叶</span>树叶挡脸就一片一片打；打完一片重新转圈看；打满 6 片还不行 → 回阶段 1，并且 60 步内不再被这棵树拽回去</li>
+  <li><span class="k">削台阶</span>贴脸 0.8 格内是实心墙、模型说树在<b>上方</b>、这局还没削满 4 组 → 把头顶那格削掉，墙从两格变一格就能跳上去；单个方块最多打 40 步</li>
+  <li><span class="k">起跳</span>连跳带前进观察 8 步，最后 y 涨了 ≥1 格算真上去了；没涨就右转 30° 换路</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 7</span>卡住怎么办：本地只报事实，动作交给模型<span class="who">什么时候进：6 步里挪不到 0.15 米、而且连续两次</span></summary>
+<ul class="tree">
+  <li><span class="k">第一步</span>先把视角摆平（低头会把地面误当成墙）</li>
+  <li><span class="k">如果</span>准心 0.8 格内贴着实心墙，而且树在上方、削台阶没超 4 组 → 去削台阶</li>
+  <li><span class="k">如果</span>准心没打到实体（可能只是小台阶、或者判定没抓住）→ 先硬走 8 步再说</li>
+  <li><span class="k">否则</span>把事实报给模型：<b>卡住了 / 准心是什么方块 / 距离多少 / 上次那个动作让你挪了多远 / 那个方块还在不在</b>；
+    模型从 12 个固定动作里选一个：前进、后退、左移、右移、跳、前进+跳、后退+跳、左移+跳、右移+跳、挖掉准心那块、左转 90°、右转 90°</li>
+  <li><span class="k">执行</span>"挖"要连做 26 步（不然草/泥土根本挖不穿），其余动作连做 8 步；做完算一次"这次到底有用没有"，下次问模型时一起给它</li>
+  <li><span class="k">问到 120 次还没解决</span>退化成"本地右转 30°"—— 保证不会卡死整局</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 8</span>合成：照配方从头做到铁镐<span class="who">什么时候进：背包攒够料，或者缺圆石/缺铁</span></summary>
+<ul class="tree">
+  <li><span class="k">顺序</span>原木 → 木板 →（工作台 → 放下）→ 木棍 → 木镐 → 木棍备到 12 根 → 石镐 2 把 → 熔炉 → 铁镐</li>
+  <li><span class="k">一条铁律</span>一次只发一个合成或放置动作，下一步先看背包确认成没成 —— 绝不连发（连发会把材料烧光）</li>
+  <li><span class="k">3x3 的东西</span>（木镐/石镐/熔炉/铁镐）必须先把准心对准环境认的那张工作台，否则环境根本不认</li>
+  <li><span class="k">同一件东西连败 6 次</span>放弃这一件，去干别的（通常是去补料）</li>
+  <li><span class="k">放工作台放不下</span>把身体往旁边挪一格，让脚下那格空出来再试（最多 3 次）</li>
+  <li><span class="k">还会自我纠偏</span>有木镐却缺圆石 → 直接去挖（不回砍树）；石镐和熔炉都有了却缺铁矿 → 去挖矿</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 9</span>工作台事务：放下 → 合成 → 拆掉收回 → 走回原位<span class="who">什么时候进：真要 3x3 合成，或合成完该拆了</span></summary>
+<ul class="tree">
+  <li><span class="k">① 站好</span>挪到格子正中心、朝向摆正（垂直于两格的交界线）</li>
+  <li><span class="k">② 转头</span>转向要放台子的邻格</li>
+  <li><span class="k">③ 对准</span>瞄邻格<b>下面的地面</b>；有草先打掉、那格有东西先挖空，否则射线永远照不到</li>
+  <li><span class="k">④ 放下</span>发一次放置；下一步看背包里台子有没有少 —— <b>少了才算真放成功</b></li>
+  <li><span class="k">⑤ 合成</span>交给阶段 8</li>
+  <li><span class="k">⑥ 拆掉收回</span>把台子打掉（最多 240 步；真打不破就承认失败，并且把"身边有台子"这条记录也清掉，免得后面一直以为有台子）</li>
+  <li><span class="k">⑦ 回位</span>先转回原朝向、再挪回原位（20 步挪不动就不死磕，交给下井阶段重新对齐）</li>
+  <li><span class="k">失败 3 次</span>这一局不再尝试放工作台</li>
+</ul>
+</details>
+
+<details>
+<summary><span class="num">阶段 10</span>两条全局保险：别跑丢、别空转<span class="who">任何阶段都在生效</span></summary>
+<ul class="tree">
+  <li><span class="k">别跑丢</span>走路类阶段离出生点超过 30 米 → 先回家，再重新找树</li>
+  <li><span class="k">别空转</span>连续 40 步"动作一样、位置也没动" → 打印现场（在哪、准心是什么），强制回阶段 1 重新决策</li>
+  <li><span class="k">别崩</span>任何一步出意外 → 记一行日志、退回阶段 1 继续跑，绝不让整局当场死掉</li>
+</ul>
+</details>
+
+<h2 id="mine">三 · 挖矿全流程（最复杂的一段，单独放大）</h2>
+
+<details open>
+<summary><span class="num">3.1</span>下井前的帐：14 个圆石、12 根木棍、2 把石镐</summary>
+<ul class="tree">
+  <li>2 把石镐 = 3+3 = 6 圆石；熔炉 = 8 圆石；合计 <b>14 个圆石</b>（实测一把石镐只够挖约 54 格，两把才够一整局）</li>
+  <li>木棍先合到 <b>12 根</b>：后面熔炉、火把、铁镐都要用，少合一次就得再爬回地面</li>
+  <li>工作台做 <b>2 张</b>：一张地面用、一张带下矿井用</li>
+  <li>圆石够了不能马上走：必须等"这一轮下井刚跑完、人还站在两格交界上"才允许去合成 —— 否则人会掉进一格宽井里，再也跨不回交界</li>
+</ul>
+</details>
+
+<details open>
+<summary><span class="num">3.2</span>竖井：站两格交界，挖成两格宽，一直降到 y=52</summary>
+<ul class="tree">
+  <li><span class="k">先找站位</span>要一块"能横着挪一格"的两格空地：
+    <ul>
+      <li>脚下这格 + 顺时针某个方向的邻格：头层要是空的、脚层要是空的、再往下一格要是实心</li>
+      <li>四个方向都不行 → 原地重测；某方向只是被树叶挡着 → 先记下来，四个方向都看完再回头把树叶打掉重试</li>
+    </ul>
+  </li>
+  <li><span class="k">再挪到交界</span>左右平移，直到自己站在两格交界上（容差 0.16 格）；对齐不稳定就不开工（最多重来 3 轮，仍不行就停手，绝不硬挖）</li>
+  <li><span class="k">挖</span>低头看脚下那块 → 砍掉 → 看它<b>正下方</b>是不是实心（岩浆/水/空 → 停手，不往空洞里降）→ 转头挖隔壁那一格（歪了就当挡路块清掉，最多 4 块）→ 视角摆回来</li>
+  <li><span class="k">等下降</span>两格都空了，人自己会掉下去一格；掉下去后如果还站在交界上，<b>直接下一层</b>（省一次对齐）；歪了就重新对齐</li>
+  <li><span class="k">掉不下去</span>重新对齐再挖（最多 3 次）→ 还不行停手（绝不"再去挖第三列"，那会把井挖成三格宽，交界这个前提就没了）</li>
+  <li><span class="k">上限</span>一段下井最多 1400 步；降到位（y ≤ 52）先做<b>交接三步</b>：回到一格正中心 → 平视 → 朝向摆正 → 进矿道</li>
+</ul>
+</details>
+
+<details open>
+<summary><span class="num">3.3</span>矿道：平着挖两格高，每进一格转 7 下看有没有铁</summary>
+<ul class="tree">
+  <li><span class="k">七向读数</span>每进一个新格子，原地转着看 7 个位置：<b>正平 / 左平 / 左下 / 右平 / 右下 / 正下 / 脚下</b>
+    <ul>
+      <li>「左下 / 右下」必须低头 <b>60°</b>（45° 不行：射线到隔壁列时还在「平」那一层，不打平层就看不见下一层）</li>
+      <li>不看"头上"：天花板上面可能是沙砾，挖了会塌</li>
+    </ul>
+  </li>
+  <li><span class="k">读到铁矿</span>先挑<b>不在脚下</b>的那几处；只有其它方向都没有，才动脚下那块；同一轮里另外几处矿记下来排队</li>
+  <li><span class="k">没矿就继续挖</span>平视挖掉前面"头格"，再挖"脚格"</li>
+  <li><span class="k">走路前先验地板</span>低头对准前方脚下那一格：必须正好是它、而且实心，才走进去；居中之后平视前进</li>
+  <li><span class="k">验不过</span>按 +90° / −180° / −90° 依次换方向重挖；三个都不行 → 沿来路退 3 格再试（最多 4 轮）→ 还不行停手</li>
+  <li><span class="k">前进被挡</span>连续 3 步没挪动 → 把挡路的头格挖掉 → 再挖脚格 → 换回镐 → 重新验地板（同一处最多清 12 次）
+    <ul><li>挡路的是沙砾/沙子 → 先把手里换成泥土再挖（镐对沙土不加速，但照样扣耐久），清完换回镐</li></ul>
+  </li>
+  <li><span class="k">上限</span>矿道累计 6000 步 → 停手，回去重新规划</li>
+</ul>
+</details>
+
+<details open>
+<summary><span class="num">3.4</span>矿脉：看到一块铁之后，按你给的口诀跟完这一窝</summary>
+<div class="quote">口诀：① 坐标对准、破坏那块矿 → ② a 破坏同列"上/下剩下那格"，变成两格高、和矿道接上 → ③ 验这两格下方有没有坠落风险 → ④ 先走进刚挖出的空腔把掉落物捡了 → ⑤ b 核对新露出的邻格 → ⑥ 前移到空腔中央、对准破坏它 → 回到 ①。</div>
+<ul class="tree">
+  <li><span class="k">③ 坠落风险</span>看这两格柱子的正下方：岩浆/水/空 → 这一段停手</li>
+  <li><span class="k">④ 为什么先进去捡</span>挖掉的矿不会自己进背包，人得走到掉落点才捡得到</li>
+  <li><span class="k">⑤ b 的候选格</span>
+    <ul>
+      <li>第一块矿分两套规则：从"正面"挖到 → 看左、右、背面、垂直那格；从"左面/右面"挖到 → 只看背面和垂直那格</li>
+      <li>之后<b>一律用正面那套 4 格</b>："背面"= 再远一格；"垂直那格"= 伙伴之外那一层</li>
+      <li>垂直那格如果是<b>天花板</b>（矿在头层）→ 不碰；如果是地板（矿在脚层）→ 挖，但先看下方是不是实心</li>
+      <li>邻格命中就进去挖；这一窝挖完 → 改试排队里的下一处 → 都没有就回矿道</li>
+    </ul>
+  </li>
+  <li><span class="k">两种特殊矿</span>
+    <ul>
+      <li><b>脚下矿</b>：不做两格空、不前移，直接对准挖，然后照常进 b</li>
+      <li><b>地板矿</b>：先退出这一格再挖，挖完核它正下方实心，通过了再走进去捡</li>
+    </ul>
+  </li>
+  <li><span class="k">停止</span>只看背包：<b>实得 3 块铁矿石</b>就停挖（不是数挖掉几块 —— 拾取有延迟，数挖掉会提前去熔炼）</li>
+</ul>
+</details>
+
+<details open>
+<summary><span class="num">3.5</span>收口：把熔炉放进"最后打掉的那块矿"的格子里</summary>
+<ul class="tree">
+  <li><span class="k">选格</span>拿最后打掉的那块矿的坐标当熔炉位</li>
+  <li><span class="k">站位</span>先走进那格把掉落物吃了 → 再退到它后面一格（规范站位）</li>
+  <li><span class="k">放</span>逐个面试：每次先算准"瞄哪个面、熔炉会落到哪一格"，落点不对就换下一个面，绝不瞎赌</li>
+  <li><span class="k">确认</span>放下后看背包熔炉有没有少 + 准心确实打在矿格的熔炉上 → 记下坐标 → <b>立刻转熔炼</b>（原地不动，别让矿道把人带远）</li>
+  <li><span class="k">例外：最后一块矿在地板层</span>熔炉不能塞进矿格（那块和目标高度差 2.12 格，环境只认 1.86 格以内）→ 改成"居中 → 平视 → 对齐轴 → 挖开面前那格 → 熔炉放进那格"</li>
+</ul>
+</details>
+
+<details open>
+<summary><span class="num">3.6</span>熔炼 → 铁锭 → 铁镐，外加火把支线</summary>
+<ul class="tree">
+  <li><span class="k">对准熔炉</span>必须让准心真的打在熔炉上（环境认这张炉子的前提）</li>
+  <li><span class="k">先放工作台</span>背包里还有台子就先放下（不放下会被当燃料烧掉）；放不下就挖熔炉正下方那格再放；真放不进就跳过</li>
+  <li><span class="k">只烧木板</span>把木板换到最前面当燃料（原木、木镐一律不动）；熔 3 个铁要 600 tick，一块木板烧 300 tick → 2 块够、3 块还够烧木炭</li>
+  <li><span class="k">一次一发</span>每步只发一次熔炼，下一步看铁锭有没有真的多出来；连续 4 次没多出来 → 放弃这一段</li>
+  <li><span class="k">火把门</span>合铁镐之前先过这道门：已有火把 → 直接合铁镐；有煤 → 合火把；只有原木 → 先把原木烧成木炭再合；什么都没有 → 跳过支线</li>
+  <li><span class="k">插火把</span>对准脚下那格、把火把放上去</li>
+  <li><span class="k">合铁镐</span>对准工作台（台子正好在熔炉正下方时会被上方熔炉擦挡 → 按绝对角度压低 15°、每步保持，最多压 6 档），然后合铁镐</li>
+  <li><span class="k">结束</span>铁镐一到手，整局结束；熔炼段超过 300 步没做完 → 放弃这一段</li>
+</ul>
+</details>
+
+<h2 id="fail">四 · 出事怎么办（它自己定的规矩）</h2>
+<table>
+<tr><th style="width:34%">遇到什么</th><th>它怎么处理</th></tr>
+<tr><td>模型没返回、超时、返回一坨乱码</td><td>当"这次没看见树/没给答案"处理，继续走本地判断，绝不因此停下</td></tr>
+<tr><td>准心什么都没打到（对着空气）</td><td>算"瞎走"，40 步没命中就换方向/扫一圈；连续 90 步没命中就停下来扫三档</td></tr>
+<tr><td>走不动了</td><td>先摆平视角 → 贴脸实心墙且树在上方就削台阶 → 没实体就先硬走 8 步 → 都不行交模型选动作</td></tr>
+<tr><td>脚下/前方是岩浆或水</td><td>停手、不下降、不挖</td></tr>
+<tr><td>方块打不掉（超配额）</td><td>记一笔、停手、过一阵（150 步）再允许重试，最多 6 轮</td></tr>
+<tr><td>矿道走不通</td><td>换向重试 → 沿来路退 3 格 → 最多 4 轮，再不行停手</td></tr>
+<tr><td>熔炉放不下</td><td>逐个面试 → 全失败就记"本局收口失败"，回矿道继续挖（不再反复重试）</td></tr>
+<tr><td>工作台打不破</td><td>240 步还不破 → 放弃拆卸，但把"身边有台子"的记录清掉（否则后面会一直以为有台子、合成连败）</td></tr>
+<tr><td>熔炼没反应</td><td>连续 4 次铁锭没变 → 放弃熔炼段，回找矿/合成</td></tr>
+<tr><td>整局空转（40 步没变）</td><td>打印现场，强制回阶段 1 重新决策</td></tr>
+<tr><td>任何意外报错</td><td>记日志、退回阶段 1，继续跑 —— 不能让一局白扔</td></tr>
+</table>
+
+<h2 id="nums">五 · 关键数字（都是代码里写死的）</h2>
+<table>
+<tr><th style="width:26%">要的东西</th><th>数量</th><th>为什么是这个数</th></tr>
+<tr><td class="n">原木</td><td>5 根</td><td>木制全套 + 备一张带到矿井的工作台</td></tr>
+<tr><td class="n">木棍</td><td>12 根</td><td>后面熔炉、火把、铁镐都要用，一次合够免得来回爬</td></tr>
+<tr><td class="n">圆石</td><td>14 个</td><td>2 把石镐（6）+ 熔炉（8）；已经有一把镐或已有熔炉时按缺口少算</td></tr>
+<tr><td class="n">石镐</td><td>2 把</td><td>一把只够挖约 54 格，一整局要挖一百多格</td></tr>
+<tr><td class="n">工作台</td><td>2 张</td><td>地面一张、矿井下一张；所有情况用完都拆掉回收</td></tr>
+<tr><td class="n">铁矿 / 铁锭</td><td>3 块 / 3 个</td><td>铁镐配方 = 3 铁锭 + 2 木棍</td></tr>
+<tr><td class="n">下井深度</td><td>y=52</td><td>铁只在 y≤64；y&lt;11 又常被岩浆灌满，52 在富集带内且安全</td></tr>
+<tr><td class="n">木板燃料</td><td>2~3 块</td><td>3 锭 = 600 tick；一块木板 300 tick；第 3 块留给烧木炭</td></tr>
+</table>
+<table>
+<tr><th style="width:26%">上限（防止烧光一局）</th><th>数值</th></tr>
+<tr><td>单个方块最多攻击</td><td>100 步（工作台 240 步、清树叶 14 步）</td></tr>
+<tr><td>一段下井 / 一条矿道 / 一段熔炼</td><td>1400 步 / 6000 步 / 300 步</td></tr>
+<tr><td>找树：单次连走 / 累计 / 总问模型</td><td>120 步 / 200 步 / 200 次（总上限 300 次）</td></tr>
+<tr><td>空转看门狗</td><td>40 步</td></tr>
+<tr><td>离出生点回撤</td><td>30 米</td></tr>
+<tr><td>官方给的整局约束</td><td>3600 秒 · 5M token · 4CPU/2GiB 无 GPU</td></tr>
+</table>
+
+<hr>
+
+<h2 id="linemap">六 · 源码位置对照（想核对时再看）</h2>
+<p class="small">左边是这一页的人话阶段，右边是 <code>agent/exp-craft/agent.py</code> 里对应的位置。页面上的数字与判据都能在这些行附近找到。</p>
+<table>
+<tr><th style="width:34%">人话阶段</th><th>源码位置（行号）</th></tr>
+<tr><td>每步总调度（看门狗、专注、锁树、信标、回撤、分派）</td><td class="n">657–808</td></tr>
+<tr><td>阶段 1 找树（问模型 + 本地三档扫描）</td><td class="n">811–840 / 982–1003 / 1005–1047</td></tr>
+<tr><td>阶段 2 朝树走（边走边修 + 复核）</td><td class="n">1050–1107</td></tr>
+<tr><td>阶段 3 对准树干</td><td class="n">1169–1205</td></tr>
+<tr><td>阶段 4 砍</td><td class="n">1208–1258</td></tr>
+<tr><td>阶段 5 捡</td><td class="n">1480–1512</td></tr>
+<tr><td>阶段 6 清树叶 / 削台阶 / 起跳</td><td class="n">1261–1275 / 1444–1461 / 1463–1477</td></tr>
+<tr><td>阶段 7 卡住脱困（12 个动作交给模型）</td><td class="n">1278–1331 / 1333–1442</td></tr>
+<tr><td>阶段 8 合成顺序与判据</td><td class="n">3219–3410（规划）/ 3412–3594（执行）</td></tr>
+<tr><td>阶段 9 工作台事务（放→用→拆→回位）</td><td class="n">5333–5601</td></tr>
+<tr><td>阶段 10 别跑丢 / 别空转 / 别崩</td><td class="n">677–707 / 768–771 / 799–807</td></tr>
+<tr><td>3.2 竖井（找两格空腔 → 对齐 → 挖 → 等下降）</td><td class="n">3991–4262（找站位）/ 4273–4643（挖与下降）</td></tr>
+<tr><td>3.3 矿道（七向读数、验地板、换向、回退、清路）</td><td class="n">1652–1675（读数表）/ 1728–2154</td></tr>
+<tr><td>3.4 矿脉（口诀五步 + 两种特殊矿）</td><td class="n">2175–2277 / 2278–2547</td></tr>
+<tr><td>3.5 收口（熔炉落点算法、地板层例外）</td><td class="n">2549–2860 / 4665–4750（落点算法）</td></tr>
+<tr><td>3.6 熔炼 + 火把 + 合铁镐</td><td class="n">4753–4815（火把）/ 4824–5180（熔炼）/ 5196–5319（熔炉旁放台子）</td></tr>
+<tr><td>所有写死的数字</td><td class="n">34–242（参数区）/ 1656–1666（七向读数表）</td></tr>
+</table>
+<p class="small">想要"一行一行 if/else 的原始结构"（695 个判断、含全部分支），看同一目录下的 <code>docs/分支结构树.html</code>；那一份是机器直接从源码导出的，适合核对，不适合读。</p>
+
+</main>
+</body>
+</html>
