@@ -24,8 +24,31 @@
 """
 import json
 import math
+import re
 
 from model_api import ModelClient
+
+# 【崩溃留痕】把未捕获异常写到 /tmp/agent-crash.log，跑完 docker cp 出来就能看到行号
+# （[我] 2026-11-26：之前 agent 崩了完全看不到 traceback，只能猜）
+import sys as _sys
+import traceback as _tb
+
+
+def _dump_exc(exc_type, exc, tb):
+    text = "".join(_tb.format_exception(exc_type, exc, tb))
+    try:
+        _sys.stderr.write(text)      # 照常打到控制台（否则异常被吞，什么都看不到）
+        _sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        with open("/tmp/agent-crash.log", "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception:
+        pass
+
+
+_sys.excepthook = _dump_exc
 
 # ============================================================================
 # ARCHITECTURE —— 四层职责严格分离（依据 行走模块设计.md §6）
@@ -99,7 +122,9 @@ EXTEND_MAX = 2
 # ============ v3.0 · 木制合成 ============
 # 决策频率：token 不计分、也不计环境步，所以「多问模型」在效率分上是免费的；
 # 这里把复核周期从 30 步压到 8 步，用 token 换成功率。
-NEED_LOGS = 5                 # 木制全套 + 备一张带到矿井的工作台 = 4 个原木
+NEED_LOGS = 6                 # [我] 2026-11-19 定：6 根原木 = 24 板。
+                              # 账：木镐 3 板 + 工作台 ×2 共 8 板 + 木棍 20 根需 5 板 = 16 板，
+                              # 余 8 板留给熔炼燃料（熔 3 锭只需 2 板）。
 CRAFT_INDEX = {               # 官方 action_items.json 的 craft_smelt_items 编号
     "planks": 29, "stick": 41, "crafting_table": 7,
     "wooden_pickaxe": 219, "stone_pickaxe": 207,
@@ -122,8 +147,10 @@ STALL_MAX = 40                # 看门狗：连续多少步「动作一样 + 位
 # ============ 下挖参数 ============
 DIG_MAX = 500                 # 下挖步数上限，防止无限挖
 STONE_NEED = 3                # 单把石镐：3 圆石
-STONE_PICKS_WANTED = 2       # [我] 2026-11-17：带两把石镐下矿（一局要挖 ~130 格）
-STICKS_WANTED = 12           # [我] 2026-11-17：木棍合 3 次（12 根）再下矿
+STONE_PICKS_WANTED = 7       # [我] 2026-11-19 定：按 350 格矿道目标配 7 把石镐
+                             # （一把 131 点 ≈ 54 格，矿道 2.4 点/格）；圆石需求随之 = 7×3+8 = 29
+STICKS_WANTED = 20           # [我] 2026-11-19 定：木棍必须备到 20 根。
+                             # 账：7 把石镐 14 + 木镐 2 + 铁镐 2 + 火把 1 = 19 根（取整到一副 20 根）
 FURNACE_NEED = 8              # 熔炉：8 圆石
 
 # ---------- 第三种下矿法 · PAIR（两格交界下挖法，用户方案 2026-11-11）----------
@@ -182,6 +209,13 @@ TUN_STABLE = 2           # 「准心不再命中该格」要连续几步才算�
 # [我] 2026-11-18：清这种方块前先把手里换成泥土，破完再换回镐 —— 省耐久，速度不变。
 TUN_GRAVEL = {"gravel", "sand"}
 TUN_SWAP_ITEM = "dirt"   # 换手用的杂物（优先泥土，没有就跳过换手）
+
+# ==== 树阶段重写总开关（[我] 2026-11-25 定：默认关）====
+# 关 = 完全走旧 S0/S1（行为与 11-18 那版一致，用于回归对比）；
+# 开 = 空手→走到树旁这一段交给新的「快照 + 扇区探索 + W2 直奔」流水线，
+#      走到树 3.5 格内就交回旧逻辑砍树/捡拾（砍/捡沿用已验证代码）。
+TREE_V3 = True    # 实验：新的独立树阶段（tree_stage.py）
+TREE_V2 = False   # 旧的"新链路"（TreeAttendant）已停用，保留开关以便回退
 PAIR_HANDOFF = ("HANDOFF_C", "HANDOFF_P", "HANDOFF_Y")   # PAIR→矿道 交接三步的子阶段
 PAIR_HANDOFF_TOL = 0.12    # 交接①「回到格中心」的容差（一步 0.216）
 PAIR_HANDOFF_MAX = 10      # 交接①最多挪几步，超了就带着残差进矿道（只记日志）
@@ -455,6 +489,3166 @@ class EnvPerception:
                 f"@{self.front_d} g={self.g_of(self.front_d)}")
 
 
+# ============ T8 · 防摔底线（本地每步；2026-11-25 树阶段重写第 1 批）============
+class FallGuard:
+    """防摔底线：只做「防止一步踩空」，不替代快照对悬崖/裂谷的判断。
+
+    设计稿 §9（`docs/设计-树阶段重写.md`）：
+      · 读「脚下 + 前方 3 格」；准心打空 = 报警；高差 g ≤ −3.0 = 悬崖（MC 摔落伤害从 3 格起）
+      · 地形的主判断在快照（API），本地只是最后一道闸
+    读数约定：45° 下视那条射线（game-reference §16）只覆盖前方约 1.62 米 ≈ 1 格多，
+    所以「前方 3 格」= 每走 3 步复测一次，不是一条射线看 3 格。
+
+    本类**只算事实 + 结论，不产生动作**（接线放到 T4/T6，避免现在干扰已跑通的行走逻辑）。
+    """
+
+    CLIFF_G = -3.0          # 高差 ≤ 这个值 = 悬崖（MC 摔落伤害从 3 格起）
+    STEP_WARN_G = -1.0      # 比一格下坡还陡 → 报警但允许走（一格下坡本身无损）
+    PROBE_EVERY = 3         # 前方读数每 3 步复测一次
+    VOID_PITCH = 30.0       # 俯仰 ≥ 这个角度（往下看）还打空，才算"前面是深谷"
+
+    @staticmethod
+    def front_g(observation):
+        """从当前准心读数反解前方地面高度 g；拿不到就 None。"""
+        hit = observation.get("crosshair_hit") or {}
+        return EnvPerception.g_of(hit.get("block_distance"))
+
+    @staticmethod
+    def verdict(g):
+        """把一个 g 翻译成本地结论：ok / warn / cliff / void（打空 = 不知道，按危险处理）。"""
+        if g is None:
+            return "void"
+        if g <= FallGuard.CLIFF_G:
+            return "cliff"
+        if g < FallGuard.STEP_WARN_G:
+            return "warn"
+        return "ok"
+
+    @staticmethod
+    def drop_gap(prev_y, now_y):
+        """这一小步掉了多少格（>0 = 往下掉）。"""
+        if prev_y is None or now_y is None:
+            return 0.0
+        return float(prev_y) - float(now_y)
+
+    @classmethod
+    def check(cls, observation, prev_y=None):
+        """每步调一次，返回事实 + 结论（不产生动作，由调用方决定）。
+
+        [我] 2026-11-25 修正：**打空只报警、不禁行**。
+        正常平视时准心经常打空（正对远处/天空），把它当危险会把人锁死在原地
+        （实测 `world-zkdx14nz`：开局每步都判"打空"→ 一直后退 → 40 步触发看门狗，循环 4 次）。
+        禁行的唯一依据是「45° 下视读数明确读出悬崖 g ≤ −3」。
+        """
+        hit = observation.get("crosshair_hit") or {}
+        g = cls.front_g(observation)
+        v = cls.verdict(g)
+        gap = cls.drop_gap(prev_y, observation["position"][1])
+        # [我] 2026-11-26 纠正：**只有"已经往下看、还打空"才算危险**（前面是深谷）。
+        # 平视时打空（看远处/天空）是常态，既不是危险也不需要复核 —— 之前把它当"要复核"，
+        # 结果和"扫描要把俯仰放回 0°"每步互相覆盖，实测空转 5629 步。
+        pitch = float((observation.get("orientation") or {}).get("pitch", 0.0))
+        looking_down = pitch >= cls.VOID_PITCH
+        void_danger = (v == "void" and looking_down)
+        if v == "void" and not looking_down:
+            v = "no_reading"          # 平视打空 = 这拍没读数，不是危险
+        return {
+            "g": g,
+            "方块": hit.get("block_name"),
+            "格": (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                   hit.get("traced_block_z")),
+            "结论": "void" if void_danger else v,
+            "可走": (v != "cliff") and not void_danger,
+            "打空报警": void_danger,
+            "需复核": False,          # 已经在往下看了，不需要再低头
+            "掉落格数": round(gap, 2),
+            "踩空事故": gap >= 2.0,
+        }
+
+
+# ============ T1 · 世界地图（树阶段重写 · 两层；2026-11-25）============
+class WorldMap:
+    """两层地图（设计稿 §4，A 方案：稀疏字典）。
+
+    格层：走过的格子逐格记 —— 地板高度 / 水置信 / 水类型 / 访问次数 / 坡度 / 群系 / 标记 / 步号
+    面层：整片只存**扇形几何**（中心方位 + 张角 + 半径带），查询时现算「这个点是否落在扇形内」
+          —— 不铺成格子，省内存也不丢精度。
+
+    方位角约定与项目其它地方一致：**0° = 朝 +z，90° = 朝 −x**
+    （与 `EnvPerception.aim_at` 的 `want_yaw = atan2(−dx, dz)` 同一套）。
+
+    两条规矩（设计稿 §4.4）：
+      · 精度红线：8 格内算事实、8 格外只算「大概」→ `sure` 字段
+      · 保质期 200 步：过期从「确定」降为「待复核」→ `fresh` / `expire`
+    """
+
+    WATER_TYPES = ("河流", "湖泊", "海洋", "水塘")
+    SLOPES = ("上", "平", "下")
+    MARKS = ("树", "卡住", "桥", "危险")
+    CATEGORIES = ("地形", "群系", "水", "障碍")
+    # 规模 → 张角（设计稿 §5.3）
+    SPAN = {"窄": 10.0, "中": 20.0, "宽": 35.0}
+    # 远近 → 半径带（设计稿 §5.3）
+    BAND = {"近": (5.0, 12.0), "中": (12.0, 28.0), "远": (28.0, 60.0)}
+
+    CONF_SURE_R = 8.0          # 8 格内算事实
+    FRESH_STEPS = 200          # 信息保质期（步）
+    W_NEW, W_OLD = 0.6, 0.4    # 权重融合：新 0.6 / 旧 0.4
+    W_OVERRIDE_GAP = 7         # 新旧权差别 ≥ 这个值 → 直接覆盖（设计稿 §4.5 第③条）
+    SAME_DIR = 15.0            # 「同一个对象」的方位容差
+
+    def __init__(self):
+        self.cells = {}        # {(x, z): {…八字段…}}
+        self.faces = []        # [face dict]
+
+    # ---------- 格层 ----------
+    def note_cell(self, x, z, step, floor_y=None, water=0, water_type=None,
+                  slope=None, biome=None, mark=None, danger=0):
+        """记一格。**只写非空字段**，其它字段保持原值（快照/读数各管一部分）。
+
+        `danger` = 本地读数确认的「这一格危险」，每次 +1，最高 3（可信度）。
+        注意：**本地只看得到"那一格"**，区域级判断必须留给 API 快照的面层。
+        """
+        c = self.cells.setdefault((int(x), int(z)), {
+            "地板": None, "水置信": 0, "水类型": None, "访问次数": 0,
+            "坡度": None, "群系": None, "标记": set(), "步号": step,
+            "危险置信": 0,
+        })
+        if floor_y is not None:
+            c["地板"] = int(floor_y)
+        if water:
+            c["水置信"] = max(0, min(3, int(water)))
+        if water_type in self.WATER_TYPES:
+            c["水类型"] = water_type
+        if slope in self.SLOPES:
+            c["坡度"] = slope
+        if biome:
+            c["群系"] = biome
+        if mark in self.MARKS:
+            c["标记"].add(mark)
+        if danger:
+            c["危险置信"] = max(0, min(3, int(c.get("危险置信", 0)) + int(danger)))
+            c["标记"].add("危险")
+        c["步号"] = int(step)
+        return c
+
+    def visit(self, x, z, step):
+        """每走一格 +1（用来避免重复走同一片）。"""
+        c = self.note_cell(x, z, step)
+        c["访问次数"] += 1
+        return c["访问次数"]
+
+    def cell(self, x, z):
+        """读一格（返回副本；不存在返回 None）。"""
+        c = self.cells.get((int(x), int(z)))
+        if c is None:
+            return None
+        out = dict(c)
+        out["标记"] = sorted(c["标记"])
+        return out
+
+    def danger_near(self, px, pz, radius=8.0):
+        """这个点周围 radius 格内，各格「危险置信」之和（给选方向打分用）。"""
+        total = 0
+        r2 = float(radius) ** 2
+        for (cx, cz), c in self.cells.items():
+            if not c.get("危险置信"):
+                continue
+            if (cx + 0.5 - px) ** 2 + (cz + 0.5 - pz) ** 2 <= r2:
+                total += int(c["危险置信"])
+        return total
+
+    def water_near(self, px, pz, radius=8.0):
+        """这个点周围 radius 格内，各格「水置信」之和（[我] 2026-11-26：水改用格级统计）。"""
+        total = 0
+        r2 = float(radius) ** 2
+        for (cx, cz), c in self.cells.items():
+            if not c.get("水置信"):
+                continue
+            if (cx + 0.5 - px) ** 2 + (cz + 0.5 - pz) ** 2 <= r2:
+                total += int(c["水置信"])
+        return total
+
+    # ---------- 面层 ----------
+    @staticmethod
+    def bearing(px, pz, ox, oz):
+        """点 (px,pz) 相对原点 (ox,oz) 的世界方位角（0~360，0 = +z）。"""
+        dx, dz = float(px) - float(ox), float(pz) - float(oz)
+        return math.degrees(math.atan2(-dx, dz)) % 360.0
+
+    @staticmethod
+    def angle_diff(a, b):
+        """两个方位角的夹角（0~180）。"""
+        d = (float(a) - float(b)) % 360.0
+        return min(d, 360.0 - d)
+
+    @classmethod
+    def point_in_face(cls, px, pz, face):
+        """这个点是否落在该扇形面里（几何判定，唯一判据）。"""
+        dx = float(px) - float(face["原点"][0])
+        dz = float(pz) - float(face["原点"][1])
+        dist = math.hypot(dx, dz)
+        r_min, r_max = face["半径带"]
+        if dist < r_min or dist > r_max:
+            return False
+        if dist <= 1e-9:
+            return False
+        return cls.angle_diff(cls.bearing(px, pz, *face["原点"]), face["中心方位"]) <= face["张角"]
+
+    def add_face(self, category, name, weight, center_yaw, half_span,
+                 r_min, r_max, step, origin, border=False, confidence=None, width=None):
+        """加一个扇形面（面层一条记录）。
+
+        同一个「类别 + 名字」且方位差 ≤15°、半径带重叠 → 认为是同一个对象，
+        按设计稿 §4.5 做 **0.6 新 / 0.4 旧** 融合，并记「同向次数」（第三次起可当实据）。
+        """
+        old = self._same_face(category, name, center_yaw, r_min, r_max)
+        if old is None:
+            face = {
+                "类别": category, "候选": {name: int(weight)},
+                "交界": bool(border), "中心方位": float(center_yaw) % 360.0,
+                "张角": float(half_span), "半径带": (float(r_min), float(r_max)),
+                "置信": int(confidence if confidence is not None else weight),
+                "原点": (float(origin[0]), float(origin[1])),
+                "步号": int(step), "同向次数": 1,
+                "宽度": float(width) if width is not None else None,
+            }
+            self.faces.append(face)
+            return face
+        if width is not None:
+            old["宽度"] = float(width)
+        # 设计稿 §4.5 的两条"直接覆盖"（[我] 2026-11-26 提醒还有这两条没做）：
+        #   ② 同一来源连续两次给同一答案 → 直接覆盖
+        #   ③ 新旧权差别 ≥7 → 直接覆盖（不再 0.6/0.4 慢慢磨）
+        new_w = int(weight)
+        old_w = int(old["候选"].get(name, 0))
+        if old.get("上次新权重") == new_w or abs(new_w - old_w) >= WorldMap.W_OVERRIDE_GAP:
+            old["候选"][name] = int(new_w)
+            old["置信"] = int(max(confidence if confidence is not None else new_w, new_w))
+        else:
+            old["候选"][name] = self.blend_weight(old_w, new_w)
+            old["置信"] = self.blend_weight(old["置信"], new_w)
+        old["上次新权重"] = new_w
+        old["步号"] = int(step)
+        old["同向次数"] += 1
+        # 多轮收缩（设计稿 §5.4）：第 2 次同向确认 → 半径带 ×0.7、张角收窄；
+        # 第 3 次再收一次并标「实」（之后不再当先验）。两次矛盾不会走到这里（会另起一个面）。
+        if old["同向次数"] in (2, 3):
+            r0, r1 = old["半径带"]
+            old["半径带"] = (round(r0 * 0.7, 2), round(r1 * 0.7, 2))
+            old["张角"] = round(max(5.0, old["张角"] * 0.8), 2)
+        if old["同向次数"] >= 3:
+            old["实"] = True
+        return old
+
+    @staticmethod
+    def blend_weight(old, new):
+        """权重融合：新 0.6 / 旧 0.4，10 分制取整。"""
+        return int(round(WorldMap.W_NEW * float(new) + WorldMap.W_OLD * float(old)))
+
+    def _same_face(self, category, name, center_yaw, r_min, r_max):
+        for f in self.faces:
+            if f["类别"] != category or name not in f["候选"]:
+                continue
+            if self.angle_diff(f["中心方位"], center_yaw) > self.SAME_DIR:
+                continue
+            if r_max < f["半径带"][0] or r_min > f["半径带"][1]:
+                continue
+            return f
+        return None
+
+    def faces_at(self, px, pz, category=None, step=None, include_expired=False):
+        """查询这个点落在哪些面里（可按类别过滤；默认剔除过期面）。"""
+        out = []
+        for f in self.faces:
+            if category is not None and f["类别"] != category:
+                continue
+            if not include_expired and step is not None and not self.fresh(f, step):
+                continue
+            if self.point_in_face(px, pz, f):
+                out.append(f)
+        return out
+
+    # ---------- 时效 ----------
+    @staticmethod
+    def fresh(face, step):
+        """保质期 200 步：没过期 = 可信。"""
+        return (int(step) - int(face["步号"])) <= WorldMap.FRESH_STEPS
+
+    def expire(self, step):
+        """把过期面的置信降一档（从「确定」降为「待复核」），返回降级了几个面。
+
+        只降一次：降级后记 `降级=True`，避免每次调用都继续往下砍。
+        """
+        n = 0
+        for f in self.faces:
+            if f.get("降级"):
+                continue
+            if not self.fresh(f, step):
+                f["置信"] = max(0, int(f["置信"]) - 2)
+                f["降级"] = True
+                n += 1
+        return n
+
+    def sure(self, px, pz, face):
+        """精度红线：距原点 8 格内算事实，8 格外只算大概（不许拿它做「能不能走」的判决）。"""
+        d = math.hypot(float(px) - face["原点"][0], float(pz) - face["原点"][1])
+        return d <= self.CONF_SURE_R
+
+    def summary(self):
+        return f"格层{len(self.cells)}格 / 面层{len(self.faces)}面"
+
+
+# ============ T2 · 环境快照：提示词 + 解析 + 画面→世界换算（2026-11-25）============
+# 设计稿 §5：一次快照返回全部；模型只填「看见了」的项；位置只能取固定档，不许自编数字。
+SNAPSHOT_TERRAIN = ("平地", "上坡", "下坡", "谷地", "山脊", "台地", "悬崖", "裂谷", "洞穴口")
+SNAPSHOT_BIOMES = ("森林", "平原", "沙漠", "沼泽", "山地", "雪原", "沙滩", "热带草原", "丛林", "海洋")
+SNAPSHOT_WATERS = ("河流", "湖泊", "海洋", "水塘")
+SNAPSHOT_HAZARDS = ("悬崖边", "岩浆", "峡谷底", "树", "挡路草丛")
+SNAPSHOT_REFS = ("坡顶", "山脊", "谷边", "河对岸", "台地边缘")   # 参照物封闭 5 个
+SNAPSHOT_UPDOWN = ("上", "中", "下")
+SNAPSHOT_BANDS = ("近", "中", "远")
+SNAPSHOT_SIZES = ("窄", "中", "宽")
+SNAPSHOT_FOV_HALF = 35.0        # 水平比例 ±1 对应 ±35°（设计稿 §5.3）
+# 水宽只能从快照的「规模」档反推（设计稿 §7 规则②用宽度判「能不能跨」）：
+SNAPSHOT_WIDTH = {"窄": 2.0, "中": 5.0, "宽": 10.0}
+
+SNAPSHOT_PROMPT = """看这一帧 Minecraft 画面，只报你**确实看见**的东西，看不见的不要写。
+
+只能从下面这些名字里选（不许自造名字）：
+地形：{terrain}
+群系：{biomes}
+水：{waters}
+危险/目标：{hazards}
+
+严格按这个 JSON 输出，不要加解释、不要加别的字段：
+{{"看到":[{{"名字":"树","水平":0.5,"上下":"中","远近":"近","规模":"中","权重":7}}],
+ "交界":{{"有":false,"群系":[],"方位":0}},
+ "关系":{{"对象":"","参照":"","关系":""}},
+ "优先级":{{"类型":"","方位":0,"远近":"近"}}}}
+
+字段取值范围（越界我就当没看见）：
+· 水平：-1 / -0.5 / 0 / 0.5 / 1 （-1 最左，+1 最右）
+· 上下：上 / 中 / 下
+· 远近：近 / 中 / 远
+· 规模：窄 / 中 / 宽（水与裂谷才填，其余填「中」）
+· 权重：0~10 的整数（只给地形和群系填，其余填 0）
+· 交界：只答「有/没有」；有就给两个群系名 + 方位
+· 关系：对象 + 参照物 + 关系，参照物只能取「坡顶 / 山脊 / 谷边 / 河对岸 / 台地边缘」
+· 优先级：整帧只填一条最该注意的（类型 + 方位 + 远近）
+
+没有的东西就整项省略，别编。""".format(
+    terrain="、".join(SNAPSHOT_TERRAIN), biomes="、".join(SNAPSHOT_BIOMES),
+    waters="、".join(SNAPSHOT_WATERS), hazards="、".join(SNAPSHOT_HAZARDS))
+
+
+def snapshot_category(name):
+    """名字 → 类别（类别不让模型填，省一个容易写错的字段）。
+
+    注意顺序：**先判水再判群系** —— 「海洋」在两张清单里都有，
+    水是更具体的身份（宽度/禁行规则都按水走），所以水优先。
+    """
+    if name in SNAPSHOT_TERRAIN:
+        return "地形"
+    if name in SNAPSHOT_WATERS:
+        return "水"
+    if name in SNAPSHOT_BIOMES:
+        return "群系"
+    if name in SNAPSHOT_HAZARDS:
+        return "障碍"
+    return None
+
+
+def _snap_h(x):
+    """水平比例归一化到固定档；不是固定档就返回 None（丢弃该项）。"""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    for slot in (-1.0, -0.5, 0.0, 0.5, 1.0):
+        if abs(v - slot) <= 0.01:
+            return slot
+    return None
+
+
+def _snap_choice(x, allowed):
+    s = str(x).strip() if x is not None else ""
+    return s if s in allowed else None
+
+
+def parse_snapshot(text):
+    """把模型回的那段 JSON 解析成规范结构；结构性坏掉返回 None（调用方沿用旧图）。
+
+    容错策略：整体结构坏了 → None；**单项**越界（名字自造 / 档位越界）→ 只丢那一项。
+    """
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1] if "```" in raw[3:] else raw[3:]
+        if raw.lower().startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+    i, j = raw.find("{"), raw.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        data = json.loads(raw[i:j + 1])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # 「看到」必须是列表；给了别的东西 = 结构性坏了，整段作废（沿用旧图）
+    seen_raw = data.get("看到")
+    if seen_raw is not None and not isinstance(seen_raw, list):
+        return None
+
+    seen, dropped = [], 0
+    for item in (seen_raw or []):
+        if not isinstance(item, dict):
+            dropped += 1
+            continue
+        name = str(item.get("名字", "")).strip()
+        cat = snapshot_category(name)
+        if cat is None:
+            dropped += 1
+            continue
+        h = _snap_h(item.get("水平", 0))
+        up = _snap_choice(item.get("上下", "中"), SNAPSHOT_UPDOWN)
+        band = _snap_choice(item.get("远近", "中"), SNAPSHOT_BANDS)
+        size = _snap_choice(item.get("规模", "中"), SNAPSHOT_SIZES)
+        if h is None or up is None or band is None or size is None:
+            dropped += 1
+            continue
+        try:
+            weight = int(round(float(item.get("权重", 0) or 0)))
+        except (TypeError, ValueError):
+            weight = 0
+        weight = max(0, min(10, weight))
+        seen.append({"类别": cat, "名字": name, "水平": h, "上下": up,
+                     "远近": band, "规模": size, "权重": weight})
+
+    border = None
+    b = data.get("交界")
+    if isinstance(b, dict) and b.get("有"):
+        biomes = [str(x).strip() for x in (b.get("群系") or [])
+                  if str(x).strip() in SNAPSHOT_BIOMES]
+        if len(biomes) >= 2:
+            try:
+                yaw = float(b.get("方位", 0) or 0) % 360.0
+            except (TypeError, ValueError):
+                yaw = 0.0
+            border = {"群系": biomes[:2], "方位": yaw}
+
+    rel = None
+    r = data.get("关系")
+    if isinstance(r, dict):
+        ref = str(r.get("参照", "")).strip()
+        obj = str(r.get("对象", "")).strip()
+        if ref in SNAPSHOT_REFS and obj:
+            rel = {"对象": obj, "参照": ref, "关系": str(r.get("关系", "")).strip()}
+
+    prio = None
+    p = data.get("优先级")
+    if isinstance(p, dict):
+        typ = str(p.get("类型", "")).strip()
+        if typ:
+            try:
+                yaw = float(p.get("方位", 0) or 0) % 360.0
+            except (TypeError, ValueError):
+                yaw = 0.0
+            prio = {"类型": typ, "方位": yaw,
+                    "远近": _snap_choice(p.get("远近", "近"), SNAPSHOT_BANDS) or "近"}
+
+    return {"看到": seen, "交界": border, "关系": rel, "优先级": prio, "丢弃": dropped}
+
+
+def shift_band(band, updown):
+    """上下槽位对距离带的影响：上方 → 外扩一档；下方 → 内收一档（设计稿 §5.3）。"""
+    order = list(SNAPSHOT_BANDS)
+    i = order.index(band) if band in order else 1
+    if updown == "上":
+        i = min(len(order) - 1, i + 1)
+    elif updown == "下":
+        i = max(0, i - 1)
+    return order[i]
+
+
+def snapshot_faces(parsed, yaw, step, origin):
+    """快照 → 扇形面参数表（交给 WorldMap.add_face 用）。
+
+    换算（设计稿 §5.3）：
+      世界方位 = 当前朝向 + 水平比例 × 35°
+      半径带   = 远近档（上/下再各挪一档）
+      张角     = 规模档 窄 ±10° / 中 ±20° / 宽 ±35°
+    """
+    out = []
+    if not parsed:
+        return out
+    for item in parsed.get("看到", []):
+        band = shift_band(item["远近"], item["上下"])
+        r_min, r_max = WorldMap.BAND[band]
+        out.append({
+            "类别": item["类别"], "名字": item["名字"],
+            "权重": item["权重"],
+            "中心方位": (float(yaw) + float(item["水平"]) * SNAPSHOT_FOV_HALF) % 360.0,
+            "张角": WorldMap.SPAN[item["规模"]],
+            "半径带": (r_min, r_max),
+            "宽度": SNAPSHOT_WIDTH[item["规模"]] if item["类别"] == "水" else None,
+            "步号": int(step), "原点": (float(origin[0]), float(origin[1])),
+        })
+    if parsed.get("交界"):
+        b = parsed["交界"]
+        out.append({
+            "类别": "地形", "名字": "群系交界" + "+".join(b["群系"]),
+            "权重": 6, "中心方位": b["方位"], "张角": SNAPSHOT_FOV_HALF,
+            "半径带": WorldMap.BAND["中"], "步号": int(step),
+            "原点": (float(origin[0]), float(origin[1])), "交界": True,
+        })
+    return out
+
+
+# ============ T10 · 路线日志与路径图（2026-11-25）============
+class RouteLog:
+    """路线记录：**每步只读一次 position，0 额外环境步**（设计稿 §10）。
+
+    · 路线点：累计走过 8 格落一个（林地/山地 6 格、沙漠 12 格）
+    · 走过的格子：每个整数格 +1，用来算「重复率」
+    · 扇区：以外出点为中心分 12 个 30° 扇区，走过即算覆盖
+    两个指标：重复率 <20%、扇区覆盖率 >70%。
+    """
+
+    INTERVAL = {"森林": 6.0, "山地": 6.0, "沙漠": 12.0}
+    DEFAULT_INTERVAL = 8.0
+    SECTORS = 12
+
+    def __init__(self):
+        self.interval = self.DEFAULT_INTERVAL
+        self.origin = None
+        self.points = []          # [(step, x, y, z)]
+        self.last = None
+        self.acc = 0.0            # 距上一个路线点已走的距离
+        self.cells = {}           # (x, z) -> 走过几次
+        self.hits = {}            # 准心命中方块统计
+        self.sectors = set()      # 走过的扇区号
+        self.marks = (50, 100, 200, 400, 800)   # 第几个路线点时打一次汇总
+
+    def set_biome(self, biome):
+        """按群系换路线点间隔（林/山 6 格、沙漠 12 格）。"""
+        name = str(biome or "")
+        for key, val in self.INTERVAL.items():
+            if key in name:
+                self.interval = val
+                return self.interval
+        self.interval = self.DEFAULT_INTERVAL
+        return self.interval
+
+    def tick(self, observation, step):
+        """每步调一次；返回这一步要打印的行（多半是空列表）。"""
+        out = []
+        px, py, pz = observation["position"]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        self.cells[(cx, cz)] = self.cells.get((cx, cz), 0) + 1
+        name = (observation.get("crosshair_hit") or {}).get("block_name")
+        if name:
+            self.hits[name] = self.hits.get(name, 0) + 1
+        if self.origin is None:
+            self.origin = (px, pz)
+        else:
+            b = WorldMap.bearing(px, pz, self.origin[0], self.origin[1])
+            self.sectors.add(int(b // (360.0 / self.SECTORS)) % self.SECTORS)
+        if self.last is not None:
+            self.acc += math.hypot(px - self.last[0], pz - self.last[1])
+        self.last = (px, pz)
+        if self.acc >= self.interval:
+            self.acc = 0.0
+            self.points.append((int(step), round(px, 2), round(py, 2), round(pz, 2)))
+            out.append(f"[ROUTE] step={step} x={px:.2f} y={py:.2f} z={pz:.2f} "
+                       f"点={len(self.points)} 格={len(self.cells)}")
+            if len(self.points) in self.marks:
+                out.append(self.summary(step))
+        return out
+
+    def repeat_rate(self):
+        """走过 ≥2 次的格数 / 走过的格数。"""
+        if not self.cells:
+            return 0.0
+        twice = sum(1 for v in self.cells.values() if v > 1)
+        return twice / float(len(self.cells))
+
+    def coverage(self):
+        """12 个扇区里走过几个。"""
+        return len(self.sectors) / float(self.SECTORS)
+
+    def summary(self, step=None):
+        return (f"[ROUTE-SUM] step={step} 路线点={len(self.points)} 走过格={len(self.cells)} "
+                f"重复率={self.repeat_rate() * 100:.1f}% 覆盖率={self.coverage() * 100:.1f}%"
+                f"（扇区 {len(self.sectors)}/{self.SECTORS}）"
+                f" 准心命中种类={len(self.hits)}")
+
+
+# ============ T3 · 快照调度（自适应间隔 + 5 个触发器；2026-11-25）============
+class SnapshotScheduler:
+    """什么时候该问一次「周围长什么样」（设计稿 §5.1）。
+
+    间隔：基准 **25 格** → 这次全空且置信高 **40 格** → 连续两次全空且同地形 **60 格（上限）**。
+    立刻回 25 格的 5 个触发器：卡住 2 步 / 地形突变 / 上次先验被证伪 / 到达扇区边界 / 进入新群系或到达参照航点。
+
+    本类只做「该不该问」，**不发模型调用**（接线在 T4/T6）；安全底线（防摔）不随间隔放宽。
+    """
+
+    BASE = 25.0
+    EMPTY_1 = 40.0
+    EMPTY_2 = 60.0
+    # 设计稿说的是 5 个触发器，其中第 ⑤ 条「进入新群系 / 到达参照航点」在实现里拆成两条，
+    # 因为两者来源不同（一个来自快照字段、一个来自航点到达）。逻辑上加起来还是那 5 件事。
+    TRIGGERS = ("卡住", "地形突变", "先验被证伪", "扇区边界", "新群系", "到达航点")
+
+    def __init__(self):
+        self.interval = self.BASE
+        self.anchor = None        # 上次快照时的位置 (x, z)
+        self.odometer = 0.0       # 上次快照之后「实际走了多少格」（绕圈也算）
+        self.empty_streak = 0     # 连续「全空」了几次
+        self.pending = None       # 待触发的立即原因（触发器压进来的）
+        self.shots = 0
+        self.history = []         # [(step, 原因, 之后的间隔)]
+        self.phase_interval = None  # 阶段专用的固定间隔（None = 用自适应间隔）
+
+    def reset(self, pos=None):
+        self.interval = self.BASE
+        # pos 允许两种写法：(x, z) 或完整位置 (x, y, z)
+        if pos:
+            self.anchor = (float(pos[0]), float(pos[2]) if len(pos) > 2 else float(pos[1]))
+        else:
+            self.anchor = None
+        self.odometer = 0.0
+        self.empty_streak = 0
+        self.pending = None
+        self.shots = 0
+        self.history = []
+
+    # ---------- 触发器 ----------
+    def note_trigger(self, name):
+        """外部观察到某个触发条件 → 下一次 due() 立刻放行，并把间隔拉回基准。"""
+        if name not in self.TRIGGERS:
+            return False
+        self.pending = name
+        self.interval = self.BASE
+        return True
+
+    def note_stuck(self, consecutive=2):
+        """卡住 2 步即触发（连坐两次明显没动）。"""
+        if consecutive >= 2:
+            return self.note_trigger("卡住")
+        return False
+
+    # ---------- 判定 ----------
+    def add_distance(self, dist):
+        """累计「实际走了多少格」。绕圈时直线距离回到 0，但里程一直在涨 —— 所以要用它判间隔。"""
+        self.odometer += max(0.0, float(dist))
+
+    def set_phase_interval(self, interval):
+        """按阶段临时改间隔（[我] 2026-11-26：W2/高精度寻找期间每 3 格拍一次）。
+
+        None = 恢复自适应间隔（W1 探索用 25 格省调用）。
+        """
+        self.phase_interval = None if interval is None else float(interval)
+
+    def due(self, pos):
+        """该不该现在发快照 → (要不要, 原因)。pos 可给 (x,z) 或 (x,y,z)。"""
+        if self.pending:
+            return True, self.pending
+        if self.anchor is None:
+            return True, "开局"
+        px, pz = (float(pos[0]), float(pos[2]) if len(pos) > 2 else float(pos[1]))
+        straight = math.hypot(px - self.anchor[0], pz - self.anchor[1])
+        # 取「直线距离」和「累计里程」里大的那个：绕圈/来回走也算走过路，否则永远不问
+        d = max(straight, self.odometer)
+        th = self.phase_interval if self.phase_interval is not None else self.interval
+        if d >= th:
+            return True, f"已走 {d:.0f} 格（≥{th:.0f}）"
+        return False, ""
+
+    # ---------- 记一次结果 ----------
+    def note_shot(self, pos, step, empty, changed=False):
+        """记一次快照的结果并决定下次间隔；返回写日志用的一句话。"""
+        self.shots += 1
+        before = self.interval
+        pz = float(pos[2]) if len(pos) > 2 else float(pos[1])
+        self.anchor = (float(pos[0]), pz)
+        self.odometer = 0.0
+        self.pending = None
+        if changed or not empty:
+            self.empty_streak = 0
+            self.interval = self.BASE
+        else:
+            self.empty_streak += 1
+            self.interval = self.EMPTY_2 if self.empty_streak >= 2 else self.EMPTY_1
+        line = (f"[SNAP] step={step} 第 {self.shots} 次快照 "
+                f"{'全空' if empty else '有东西'}{'（有变化）' if changed else ''}"
+                f" → 下次间隔 {before:.0f}→{self.interval:.0f} 格"
+                f"（连续全空 {self.empty_streak} 次）")
+        self.history.append((int(step), line, self.interval))
+        return line
+
+
+# ============ T9 · 关系航点（2026-11-25 树阶段重写第 2 批）============
+class Waypoints:
+    """关系航点（设计稿 §5.5）：解决「树从视野里消失后就找不到」。
+
+    模型回的关系三元组（例：`树 + 坡顶 + 上面`）→ 本地把**参照物**写进面层当地形面，
+    并当作航点：走到那个参照物附近就**无条件再问一次快照**（不受 25/40/60 间隔限制）。
+    参照物封闭 5 个（坡顶/山脊/谷边/河对岸/台地边缘），防止模型自由发挥。
+    """
+
+    ARRIVE_TOL = 3.0        # 距目标点 ≤3 格就算到点
+
+    def __init__(self, world=None):
+        self.world = world
+        self.items = []
+
+    def add_from_relation(self, parsed, step, origin):
+        """把一条关系变成「参照物面 + 航点」。找不到对象对应的面就放弃（返回 None）。"""
+        rel = (parsed or {}).get("关系")
+        if not isinstance(rel, dict):
+            return None
+        ref, obj = rel.get("参照"), rel.get("对象")
+        if ref not in SNAPSHOT_REFS or not obj:
+            return None
+        src = None
+        for f in (self.world.faces if self.world is not None else []):
+            if obj in f["候选"]:
+                src = f
+                break
+        if src is None:
+            return None
+        # 参照物沿用「对象」那一面的方位与半径带：关系说的就是同一方向上的东西
+        r_lo, r_hi = src["半径带"]
+        face = self.world.add_face("地形", ref, 6, src["中心方位"], src["张角"],
+                                   r_lo, r_hi, step, origin)
+        # 目标点 = 原点 + 方向 × 半径带下沿（走到参照物的近边就算到）
+        ang = math.radians(face["中心方位"])
+        target = (float(origin[0]) - math.sin(ang) * r_lo,
+                  float(origin[1]) + math.cos(ang) * r_lo)
+        item = {"参照": ref, "对象": obj, "关系": rel.get("关系", ""),
+                "面": face, "目标点": target, "已到": False, "步号": int(step)}
+        self.items.append(item)
+        return item
+
+    def check_arrival(self, px, pz):
+        """这一步走到了哪个参照物（返回**刚到**的那几条，已到过的不再返回）。"""
+        hit = []
+        for it in self.items:
+            if it["已到"]:
+                continue
+            tx, tz = it["目标点"]
+            near = math.hypot(float(px) - tx, float(pz) - tz) <= self.ARRIVE_TOL
+            inside = self.world is not None and self.world.point_in_face(px, pz, it["面"])
+            if near or inside:
+                it["已到"] = True
+                hit.append(it)
+        return hit
+
+    def pending(self):
+        return [it for it in self.items if not it["已到"]]
+
+    def summary(self):
+        return f"航点{len(self.items)}个（未到 {len(self.pending())}）"
+
+
+# ============ T7 · 水的三条规则（判定部分；2026-11-25 树阶段重写第 3 批）============
+class WaterGuard:
+    """水的规则（设计稿 §7）：只做**判定**，「后退 1~2 格 → 换扇区」的动作留给 T4。
+
+    ① 不靠近：水面周围 **2 格**内禁走
+    ② 不过：水宽 **≥3 格** → 该扇区**永久放弃**（水宽只能从快照的「规模」档反推）
+    ③ 不绕边：撞到水/禁走区 → 记录「要后退 + 换扇区」，绝不沿岸侧移
+
+    水的一切判断**只来自快照字段**（面层「水」类别 / 格层水置信），本地不猜「水坑还是河」。
+    到水面的距离用一个近似公式：径向超出量与切向超出量的合成（见 distance_to）。
+    """
+
+    NEAR_BUFFER = 2.0     # 规则①：距水面 2 格内禁走
+    WIDE_LIMIT = 3.0      # 规则②：宽度 ≥3 格判不可跨越
+    RETREAT = 2           # 规则③：撞到后要后退几格（T4 才执行）
+
+    @staticmethod
+    def distance_to(px, pz, face):
+        """点到这块水「扇形区域」的近似距离（0 = 在水面区域内）。
+
+        径向：超出半径带的部分（r_min − d 或 d − r_max）；
+        切向：角差超出张角的部分对应的弧长（d·sin(超角)）。两者取勾股合成。
+        """
+        ox, oz = face["原点"]
+        d = math.hypot(float(px) - ox, float(pz) - oz)
+        r_lo, r_hi = face["半径带"]
+        radial = 0.0
+        if d < r_lo:
+            radial = r_lo - d
+        elif d > r_hi:
+            radial = d - r_hi
+        diff = WorldMap.angle_diff(WorldMap.bearing(px, pz, ox, oz), face["中心方位"])
+        tang = 0.0
+        if diff > face["张角"]:
+            tang = d * math.sin(math.radians(diff - face["张角"]))
+        return math.hypot(radial, tang)
+
+    @classmethod
+    def segment_hits(cls, px, pz, tx, tz, world, step=0.5):
+        """从 (px,pz) 走到 (tx,tz) 这条直线，是否进入任何水面的缓冲带。
+
+        [我] 2026-11-25：原来只拿「目标点」一个点判水，一滴水就能废掉整个 30° 扇区；
+        改成沿路线采样求交，判的是**这条路穿不穿水**（形状判定），不是"这个方向有没有水"。
+        """
+        if world is None:
+            return None
+        length = math.hypot(float(tx) - float(px), float(tz) - float(pz))
+        n = max(2, int(length / step) + 1)
+        for i in range(n + 1):
+            t = i / float(n)
+            x = float(px) + (float(tx) - float(px)) * t
+            z = float(pz) + (float(tz) - float(pz)) * t
+            for f in world.faces:
+                if f["类别"] != "水":
+                    continue
+                if cls.distance_to(x, z, f) <= cls.NEAR_BUFFER:
+                    return f
+        return None
+
+    @classmethod
+    def verdict(cls, px, pz, world):
+        """这个点能不能走 → dict(可走 / 原因 / 到水距离 / 是不是宽水)。"""
+        if world is None:
+            return {"可走": True, "原因": "", "到水距离": None, "宽水": False}
+        nearest = None
+        for f in world.faces:
+            if f["类别"] != "水":
+                continue
+            d = cls.distance_to(px, pz, f)
+            if nearest is None or d < nearest[0]:
+                nearest = (d, f)
+        if nearest is None:
+            return {"可走": True, "原因": "视野内没有记录到水", "到水距离": None, "宽水": False}
+        d, face = nearest
+        width = face.get("宽度")
+        wide = width is not None and width >= cls.WIDE_LIMIT
+        if d <= cls.NEAR_BUFFER:
+            why = f"离水 {d:.1f} 格（缓冲 {cls.NEAR_BUFFER:.0f} 格内禁走）"
+            if wide:
+                face["放弃"] = True
+                why += f"，且这块水宽约 {width:.0f} 格（≥{cls.WIDE_LIMIT:.0f}）→ 该扇区永久放弃"
+            return {"可走": False, "原因": why, "到水距离": d, "宽水": wide}
+        return {"可走": True, "原因": f"离水 {d:.1f} 格，外侧", "到水距离": d, "宽水": wide}
+
+    @classmethod
+    def bump(cls, px, pz, face=None):
+        """撞到水/禁走区：只回报事实，动作（后退 + 换扇区）由 T4 执行。"""
+        return {"后退格数": cls.RETREAT, "换扇区": True,
+                "原因": "撞到水或禁走区，绝不沿岸侧移",
+                "位置": (round(float(px), 2), round(float(pz), 2)),
+                "该面": None if face is None else face.get("候选")}
+
+    @staticmethod
+    def abandoned(world):
+        """已经被判定「永久放弃」的水面。"""
+        if world is None:
+            return []
+        return [f for f in world.faces if f["类别"] == "水" and f.get("放弃")]
+
+
+# ============ T4 · 动作组执行器（2026-11-25 树阶段重写第 2 批）============
+class Skills:
+    """动作组（设计稿 §6）：API 只给「组名 + 参数」，本地负责把它走完。
+
+    5 个组（Step_up 与自动跳跃按 [我] 2026-11-25 的决定后置）：
+      Turn_to(方位角) / Walk_forward(格数≤12) / Walk_to_point(x,z) / Look_round(4 向×2 档) / Clear_one
+
+    统一外壳：每组都有 前置条件 / 执行方式 / 终止条件 / 成功判据；
+    **组内每步自己核对**（走了多远、准心还是不是那格、朝向对不对），一不符立刻中止并回报。
+    回报固定字段：组 / 参数 / 结果 / 步数 / 实际走格 / 被挡 / 终点误差。
+    参数一律用「格」；1 格 ≈ 4.6 步。
+    """
+
+    CELL_STEPS = 4.6        # 平地理论值：1 格 ≈ 4.6 步（设计稿 §6.1）
+    # [我] 2026-11-25 实测修正：真机走一段路，60 步只走 6~7 格 → **每格要 8.5~10 步**
+    # （转向、绕坡、被挡都算在里面）。所以组内步数上限一律按这个值算，别再按理论值。
+    CELL_STEPS_WALK = 8.5
+    TURN_STEP = 15.0        # 转向吸附一档 = 15°
+    TURN_TOL = 7.0          # 转向到位：角差 ≤7°
+    BLOCK_EPS = 0.05        # 单步位移小于它就算「没动」
+    BLOCK_STEPS = 3         # 连续 3 步没动 = 被挡
+    JUMP_AT = 2             # 连续 2 步没动就先跳（[我] 2026-11-25：走不动就跳）
+    JUMP_MAX = 3            # 一组里最多跳几次
+    # 复用旧跳跃模块（2026-11-18 实测能上 1 格台阶）：连续 8 步「前进+起跳」，再判 y 净增
+    JUMP_STEPS = 8
+    Y_GAIN = 1.0
+    JUMP_ACTION = [1, 0, 1, 12, 12, 0, 0, 0]
+    UP_CLEAR_MAX = 26       # 挖「台阶上方那格」最多打几下
+    TO_POINT_TOL = 1.5      # 走点到位：距目标 ≤1.5 格
+    TO_POINT_MAX = 60       # 走点步数下限（实际按距离 ×8.5 ×1.3 算，见 start）
+    CLEAR_MAX = 26          # 清一格最多 26 步
+    CLEAR_GONE = 2          # 准心连续 2 步不再命中 = 方块已消失
+    # 4 个方位（0/90/180/270，单位是转头格数）× 2 个俯仰（45° / 75°）= 8 条射线
+    SCAN_RAYS = ((0, 45.0), (0, 75.0), (6, 45.0), (6, 75.0),
+                 (12, 45.0), (12, 75.0), (18, 45.0), (18, 75.0))
+
+    def __init__(self, world=None):
+        self.world = world      # 可选：给 T1 地图，用来做「前置无水」检查
+        self.run = None
+
+    def busy(self):
+        return self.run is not None
+
+    def _say(self, msg):
+        print(f"[SKILL] {msg}", flush=True)
+
+    # ---------- 起步（前置条件在这里卡） ----------
+    def start(self, name, observation=None, **params):
+        if self.run is not None or observation is None:
+            return False
+        pos = observation["position"]
+        run = {"组": name, "参数": dict(params), "步数": 0,
+               "起步": (float(pos[0]), float(pos[2])), "上一位置": (float(pos[0]), float(pos[2])),
+               "没动": 0, "被挡": False, "读数": []}
+        if name == "Turn_to":
+            if "方位" not in params:
+                return False
+            run["目标方位"] = float(params["方位"]) % 360.0
+        elif name == "Walk_forward":
+            cells = float(params.get("格数", 0) or 0)
+            if cells <= 0:
+                return False
+            run["格数"] = min(12.0, cells)
+            run["步数上限"] = int(run["格数"] * self.CELL_STEPS_WALK * 1.3) + 6
+            run["跳"] = 0
+            if not self._water_ok(pos[0], pos[2]):
+                return False
+        elif name == "Chop":
+            if "cell" not in params:
+                return False
+            run["目标"] = tuple(int(v) for v in params["cell"][:3])
+            run["P"] = tuple(run["目标"])
+            run["C阶段"] = None
+            run["面尝试"] = 0
+            run["无进展"] = 0
+        elif name == "Strafe":
+            run["参数"] = dict(params)
+            run["方向"] = int(params.get("方向", 1))
+            if run["方向"] not in (1, 2):
+                return False
+            run["步数上限"] = 24
+        elif name == "Walk_to_point":
+            if "x" not in params or "z" not in params:
+                return False
+            run["目标点"] = (float(params["x"]), float(params["z"]))
+            dist = math.hypot(run["目标点"][0] - float(pos[0]),
+                              run["目标点"][1] - float(pos[2]))
+            # 按实测步速给步数上限（而不是死写 60）
+            run["步数上限"] = max(self.TO_POINT_MAX,
+                                int(dist * self.CELL_STEPS_WALK * 1.3) + 10)
+            run["跳"] = 0
+            if not self._water_ok(run["目标点"][0], run["目标点"][1]):
+                return False
+        elif name == "Look_round":
+            run["序号"] = 0
+            run["基准朝向"] = float(observation["orientation"]["yaw"]) % 360.0
+            run["步数上限"] = len(self.SCAN_RAYS) * 4
+        elif name == "Clear_one":
+            hit = observation.get("crosshair_hit") or {}
+            cell = (hit.get("traced_block_x"), hit.get("traced_block_y"), hit.get("traced_block_z"))
+            if cell[0] is None:
+                return False            # 前置：准心必须已经指着要清的那一格
+            run["起始格"] = (int(cell[0]), int(cell[1]), int(cell[2]))
+            run["步数上限"] = self.CLEAR_MAX
+            run["消失计数"] = 0
+        else:
+            return False
+        self.run = run
+        return True
+
+    def _water_ok(self, px, pz):
+        """前置：这个格能不能走 —— **只认格级证据**（走过了 / 准心确认过水）。
+
+        [我] 定过：扇形只做方向降权、**绝不封路**。之前这里用 `WaterGuard.verdict`（吃扇形），
+        结果快照一记水面就把"前进一格"永久拒掉 → NOOP 56%（`world-k8cmk5ee`）。
+        """
+        if self.world is None:
+            return True
+        if self.world.water_near(px, pz, 1.2) > 0:
+            return False
+        cell = self.world.cells.get((int(math.floor(px)), int(math.floor(pz)))) or {}
+        return not bool(cell.get("水置信"))
+
+    # ---------- 每步 ----------
+    def step(self, observation):
+        """返回 (动作, 回报或 None)。回报非空表示这个组结束了。"""
+        r = self.run
+        if r is None:
+            return list(NOOP), None
+        r["步数"] += 1
+        name = r["组"]
+        handler = {"Turn_to": self._turn_to, "Walk_forward": self._walk_forward,
+                   "Walk_to_point": self._walk_to_point, "Look_round": self._look_round,
+                   "Clear_one": self._clear_one, "Strafe": self._strafe,
+                   "Chop": self._chop}[name]
+        return handler(observation)
+
+    def _chop(self, observation):
+        """**砍树技能**（技能层的一个模块）：给定一个树干格，负责"对准 → 砍 → 上下块 → 砍"。
+
+        [我] 2026-11-26 要求：砍必须是技能模块之一（和走点/转向/平移/清方块并列），
+        不许塞回旧阶段机里。
+        规则：
+          ① 准心命中木头且够得着 → 攻击（**不许再改视角**，否则破坏进度清零）
+          ② 没命中 → 对准目标格（转身体/抬头低头）
+          ③ 目标格已经碎（不再是木头）→ 换到同列「上方那块」；上方不是木 → 先看「下方那块」
+          ④ 连续 40 拍没砍碎任何东西 → 结束（回报：没砍到）
+        """
+        r = self.run
+        pos = observation["position"]
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        dist = hit.get("block_distance")
+
+        # ③ 目标格已碎 → 轮换到同列上方/下方
+        if self._is_wood_name(name) and dist is not None and (int(hit["traced_block_x"]),
+                                                             int(hit["traced_block_y"]),
+                                                             int(hit["traced_block_z"])) == tuple(r["目标"]):
+            r["无进展"] = 0
+        elif r.get("上一格") is not None:
+            tx, ty, tz = r["目标"]
+            r["目标"] = (tx, ty + 1, tz)      # 先找上方那块
+            r["上一格"] = None
+            r["无进展"] = 0
+
+        # ① 命中就砍（姿态完全不动）
+        if self._is_wood_name(name) and dist is not None and float(dist) <= REACH:
+            act = list(NOOP)
+            act[5] = 3
+            r["无进展"] = 0
+            return act, None
+
+        # ② 对准目标格
+        yb, pb = EnvPerception.aim_at(observation, *r["目标"])
+        if yb != 0 or pb != 12:
+            act = list(NOOP)
+            act[3] = pb
+            act[4] = 12 + max(-12, min(12, int(yb)))
+            r["无进展"] = r.get("无进展", 0) + 1
+        else:
+            # 角度已经对准但准心不是木头 → 往前挪一步靠近
+            act = list(FORWARD)
+            r["无进展"] = r.get("无进展", 0) + 1
+        if r["无进展"] >= 40:
+            return list(NOOP), self._finish("没砍到")
+        return act, None
+
+    @staticmethod
+    def _is_wood_name(name):
+        return name in {"wood", "log", "log2"}
+
+    # ---------- C 模块：砍树（按 docs/设计-树阶段模块结构v2.md 第 6 条）----------
+    @staticmethod
+    def _aim_bins_to_point(observation, x, y, z):
+        """把视角调到指向某个**点**（侧面中心用）：返回 (水平档, 俯仰档)。
+
+        契约与 `aim_at` 一致：返回的是"相对当前朝向还要转几档"，0/12 表示已到位。
+        """
+        px, py, pz = observation["position"]
+        yaw = float(observation["orientation"]["yaw"])
+        pit = float(observation["orientation"]["pitch"])
+        dx, dz = float(x) - float(px), float(z) - float(pz)
+        want = math.degrees(math.atan2(-dx, dz)) % 360.0
+        dyaw = (want - yaw + 540.0) % 360.0 - 180.0
+        yb = int(round(dyaw / 15.0))
+        horiz = math.hypot(dx, dz)
+        want_p = math.degrees(math.atan2((float(py) + 1.62) - float(y), max(0.3, horiz)))
+        pb = 12 + int(round((want_p - pit) / 15.0))
+        return max(-12, min(12, yb)), max(0, min(24, pb))
+
+    @staticmethod
+    def face_centers(px, py, pz, bx, by, bz):
+        """方块**侧面中心**（朝人的那一面），按到人的距离排序，取最近 2 个。
+
+        方块 (bx,by,bz) 占 x∈[bx,bx+1]、y∈[by,by+1]、z∈[bz,bz+1]；
+        四个水平侧面的中心分别在其 +x/-x/+z/-z 面心。人眼在 (px, py+1.62, pz)。
+        """
+        eye_y = float(py) + 1.62
+        cx, cz = float(bx) + 0.5, float(bz) + 0.5
+        faces = [(float(bx) + 1.0, float(by) + 0.5, cz),   # +x
+                 (float(bx), float(by) + 0.5, cz),         # -x
+                 (cx, float(by) + 0.5, float(bz) + 1.0),   # +z
+                 (cx, float(by) + 0.5, float(bz))]         # -z
+        faces.sort(key=lambda f: (f[0] - float(px)) ** 2 + (f[2] - float(pz)) ** 2)
+        out = []
+        for fx, fy, fz in faces[:2]:
+            out.append((fx, fy, fz))
+        return out
+
+    def _chop(self, observation):
+        """砍树模块（C）：C1 砍命中块 → C2 下方/上方逐块 → C3 终止。"""
+        r = self.run
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        dist = hit.get("block_distance")
+
+        def coords(h):
+            return (int(h.get("traced_block_x")), int(h.get("traced_block_y")),
+                    int(h.get("traced_block_z")))
+
+        # 准心读数是否就是目标方块
+        aimed = (name in WOODS or name in LEAVES) and dist is not None \
+            and coords(hit) == tuple(r["目标"])
+
+        # ① 命中目标方块 → 破坏（姿态不动）
+        if aimed:
+            if name in WOODS:
+                act = list(NOOP)
+                act[5] = 3
+                r["无进展"] = 0
+                return act, None
+            # 命中的是树叶 → 也打（就是挡路的叶，C2② 的循环）
+            act = list(NOOP)
+            act[5] = 3
+            r["无进展"] = 0
+            return act, None
+
+        # ② 瞄准：对目标格的两个侧面中心各尝试一次
+        tries = r.get("面尝试", 0)
+        faces = self.face_centers(observation["position"][0], observation["position"][1],
+                                  observation["position"][2], *r["目标"])
+        if tries < len(faces):
+            fx, fy, fz = faces[tries]
+            yb, pb = self._aim_bins_to_point(observation, fx, fy, fz)
+            if yb != 0 or pb != 12:
+                act = list(NOOP)
+                act[3] = pb
+                act[4] = 12 + max(-12, min(12, int(yb)))
+                r["面尝试"] = tries + 1
+                r["无进展"] = r.get("无进展", 0) + 1
+                if r["无进展"] >= 40:
+                    return list(NOOP), self._finish("没砍到")
+                return act, None
+        # ③ 两个面都试过（或角度已到位）但读数不是目标 → 换块
+        r["面尝试"] = 0
+        px, py, pz = tuple(r["目标"])
+        stage = r.get("C阶段")
+        if stage is None:
+            r["C阶段"] = "下方"
+            r["目标"] = (px, py - 1, pz)
+        elif stage == "下方":
+            r["C阶段"] = "上方"
+            r["目标"] = (r.get("P", (px, py + 1, pz))[0],
+                         r.get("P", (px, py + 1, pz))[1] + 1, r.get("P", (px, py + 1, pz))[2])
+        else:
+            return list(NOOP), self._finish("上下链断")
+        r["无进展"] = r.get("无进展", 0) + 1
+        if r["无进展"] >= 40:
+            return list(NOOP), self._finish("没砍到")
+        return list(NOOP), None
+
+    def _strafe(self, observation):
+        """**纯平移一格**（左 1 / 右 2），朝向完全不变。
+
+        [我] 2026-11-26：之前"左移/右移"用走点组，走点组会先转向目标点 →
+        看起来像"右转完又转回去"，还会和 W2 的转向抽搐。
+        """
+        r = self.run
+        pos = observation["position"]
+        here = (float(pos[0]), float(pos[2]))
+        moved = self._dist(r["上一位置"], here) if r.get("上一位置") else 0.0
+        r["上一位置"] = here
+        if moved >= 0.85:
+            return list(NOOP), self._finish("成功")
+        act = list(NOOP)
+        act[1] = int(r["参数"].get("方向", 1))
+        return act, None
+
+    # ---------- 工具 ----------
+    @staticmethod
+    def _wrap(deg):
+        return (float(deg) + 540.0) % 360.0 - 180.0
+
+    @staticmethod
+    def _dist(a, b):
+        return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
+
+    def _turn_bins(self, dyaw):
+        return max(-12, min(12, int(round(dyaw / self.TURN_STEP))))
+
+    def _finish(self, result, note=""):
+        r = self.run
+        self.run = None
+        pos_ok = r.get("上一位置")
+        walked = self._dist(r["起步"], pos_ok) if pos_ok else 0.0
+        return {
+            "组": r["组"], "参数": r["参数"], "结果": result, "步数": r["步数"],
+            "实际走格": round(walked, 2), "被挡": bool(r["被挡"]),
+            "终点误差": round(r.get("终点误差", 0.0), 2),
+            "读数": r.get("读数", []), "说明": note,
+        }
+
+    # ---------- 各组 ----------
+    def _turn_to(self, observation):
+        r = self.run
+        dyaw = self._wrap(r["目标方位"] - observation["orientation"]["yaw"])
+        r["终点误差"] = abs(dyaw)
+        if abs(dyaw) <= self.TURN_TOL:
+            return list(NOOP), self._finish("成功")
+        act = list(NOOP)
+        act[4] = 12 + self._turn_bins(dyaw)
+        return act, None
+
+    def _two_block_wall(self, observation):
+        """沿用旧逻辑的判据：**准心距离 ≤0.8 米且是实体方块 = 贴住 2 格以上的墙**。
+
+        [我] 2026-11-26：这种墙跳不过去（实测 238 段跳跃里 77% 毫无进展），
+        所以**不跳、直接转**；只有 >0.8 米的一格台阶才值得跳。
+        """
+        hit = observation.get("crosshair_hit") or {}
+        name, dist = hit.get("block_name"), hit.get("block_distance")
+        if dist is None or name is None:
+            return False
+        return float(dist) <= ATTACHED_D and name not in NO_HIT and name not in PASSABLE
+
+    def _jump_step(self, observation, r):
+        """走不动时复用旧跳跃模块的做法：**连续 8 步「前进+起跳」**，再看 y 净增。
+
+        返回 (动作, 状态)：状态 "jumping"=继续跳、"jumped"=上去了、"failed"=没上去、"none"=没在跳。
+        （[我] 2026-11-25：之前只跳一步就放弃，所以整局卡在一格台阶前 92% 的步数没位移。）
+        """
+        st = r.get("跳中")
+        if st is None:
+            if r["没动"] < self.JUMP_AT or r.get("跳", 0) >= self.JUMP_MAX:
+                return None, "none"
+            if self._two_block_wall(observation):
+                return None, "wall"          # 2 格墙：跳不上去，交给调用方直接换方向
+            st = r["跳中"] = {"y0": observation["position"][1], "n": 0}
+            r["跳"] = r.get("跳", 0) + 1
+        st["n"] += 1
+        if st["n"] <= self.JUMP_STEPS:
+            return list(self.JUMP_ACTION), "jumping"
+        gain = observation["position"][1] - st["y0"]
+        r["跳中"] = None
+        if gain >= self.Y_GAIN:
+            r["没动"] = 0
+            return list(FORWARD), "jumped"
+        return None, "failed"
+
+    CLEARABLE = ("leaves",)   # [我] 2026-11-26：只挖树叶；别的方块一律不挖（不泛化）
+    WATER_NAMES = ("water", "flowing_water")
+
+    def _water_ahead(self, observation):
+        """用**每步已有的那条准心读数**顺手判水（不额外花步数）。
+
+        [我] 2026-11-26：既然每步都要读准心判断坡/崖，同一次读数就能看出前方是不是水；
+        是水就停下、转 30° 绕开，别一脚踩进去淹死（上一局溺水死了 2 次）。
+        """
+        hit = observation.get("crosshair_hit") or {}
+        # [我] 定过：**能不能迈这一步只看准心那一条射线**（水=停+转30°）；
+        # 水面扇形只用于方向降权，**不能用来封路**
+        # （2026-11-26 我加过"扇形线段求交"，结果每步都判水 → 低头/回平视来回 5980 步）
+        return hit.get("block_name") in self.WATER_NAMES
+
+    def _water_turn(self, observation, r, act):
+        """前方疑似是水 → **先低头检查看清**（[我] 早前就要求过：遇水/遇崖先低头看清，不许猜）。
+
+        ① 俯仰还没低下去 → 先低头 45°（这一拍不做别的）
+        ② 低头读数：确实是 `water` → 记进格层，停步、转 30° 绕
+        ③ 低头读数不是水（冰/雪/草地）→ 恢复平视，继续走（冰能走，只是滑）
+        """
+        r["避水"] = r.get("避水", 0) + 1
+        hit = observation.get("crosshair_hit") or {}
+        pitch = float((observation.get("orientation") or {}).get("pitch", 0.0))
+        if pitch < 30.0:
+            r["查水"] = True
+            self.checking_water = True      # 水检查进行中 → 自动回平视让位（否则两段逻辑互抢）
+            out = list(NOOP)
+            out[3] = EnvPerception.pitch_action(observation, 45.0)
+            return out
+        r["查水"] = False
+        self.checking_water = False
+        if hit.get("block_name") in self.WATER_NAMES:
+            if self.world is not None and hit.get("traced_block_x") is not None:
+                self.world.note_cell(int(hit["traced_block_x"]), int(hit["traced_block_z"]),
+                                     observation.get("step") or 0, water=2)
+            self._say("低头确认：前方是水 → 记进地图 + 回正视角，交给模型自己绕（本地不转）")
+            w2r = getattr(self, "w2", None)
+            if isinstance(w2r, dict):
+                w2r["wet_note"] = True      # 下一次询问时把"前方是水"当事实告诉模型
+            # [我] 2026-11-26 定：**撤掉本地自动转 30°**，只上报事实、由模型决定怎么绕。
+            # 这一组就此结束（回正视角），下一次询问把"前方是水"带给模型。
+            out = list(NOOP)
+            out[3] = EnvPerception.pitch_action(observation, 0.0)
+            self.pending_water = out        # 让调用方先回正这一拍，再结束本组
+            return None
+        out = list(NOOP)
+        out[3] = EnvPerception.pitch_action(observation, 0.0)   # 不是水 → 回平视继续走
+        return out
+
+    def _clear_above(self, observation, r):
+        """跳不上去时：**先瞄一眼确认**，头上/前方那格是不是树叶，是才挖掉。
+
+        [我] 2026-11-26 明确：不许泛化成"见方块就挖"。只处理「树叶把头顶空间压住」这一种：
+          候选 = 头顶正上方（脚底+2）→ 前方格上方 → 前方格本身
+          只有瞄到的那格**确实是 leaves** 才动手；否则不挖，交给调用方换方向。
+        状态：aim / mine / wait / done（挖掉了）/ none（不是这种情况）。
+        """
+        hit = observation.get("crosshair_hit") or {}
+        if r.get("清上方") is None:
+            r["清上方"] = False
+            pos = observation["position"]
+            fx, fz = (hit.get("traced_block_x"), hit.get("traced_block_z"))
+            feet = int(math.floor(float(pos[1])))
+            cands = []
+            if fx is not None:
+                cands = [(int(fx), feet + 2, int(fz)),        # 前方格上方（跳跃时头部会撞到这）
+                         (int(math.floor(pos[0])), feet + 2, int(math.floor(pos[2]))),  # 头顶正上方
+                         (int(fx), feet + 1, int(fz))]        # 前方格本身
+            r["清候选"] = cands
+            r["清上方"] = True
+        cands = r.get("清候选") or []
+        if not cands:
+            return None, "none"
+        cell = cands[0]
+        yb, pb = EnvPerception.aim_at(observation, *cell)
+        act = list(NOOP)
+        if yb != 0 or pb != 12:
+            act[3] = max(0, min(24, pb))
+            act[4] = 12 + max(-12, min(12, yb))
+            return act, "aim"
+        cur = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        name = hit.get("block_name")
+        on_target = cur[0] is not None and (int(cur[0]), int(cur[1]), int(cur[2])) == cell
+        if on_target and name in self.CLEARABLE:
+            if r.get("清上方打", 0) == 0:
+                self._say(f"确认：{cell} 是 {name}（挡在头上）→ 挖掉它")
+            r["清上方打"] = r.get("清上方打", 0) + 1
+            act[5] = 3
+            if r["清上方打"] > self.UP_CLEAR_MAX:
+                return None, "done"
+            return act, "mine"
+        # 瞄到的不是树叶（或没对上）→ 换下一个候选；全部不是就放弃
+        cands.pop(0)
+        if not cands:
+            return None, "none"
+        return list(NOOP), "wait"
+
+    def _walk_forward(self, observation):
+        r = self.run
+        r["上一步走"] = True
+        pos = (float(observation["position"][0]), float(observation["position"][2]))
+        moved = self._dist(r["上一位置"], pos)
+        walked = self._dist(r["起步"], pos)
+        r["上一位置"] = pos
+        r["没动"] = r["没动"] + 1 if moved < self.BLOCK_EPS else 0
+        r["被挡"] = r["没动"] >= self.BLOCK_STEPS
+        jump_act, jump_status = self._jump_step(observation, r)
+        if jump_status == "jumping":
+            return jump_act, None
+        if jump_status == "wall":
+            r["被挡"] = True
+            return list(NOOP), self._finish("中止", "贴住 2 格墙，跳不上去 → 换方向")
+        if jump_status == "failed":
+            # 跳不上去：先抬头挖掉「台阶上方那格」（树叶），再给一次跳的机会
+            a, st = self._clear_above(observation, r)
+            if st in ("aim", "mine", "wait"):
+                return (a if a is not None else list(NOOP)), None
+            r["没动"], r["跳"] = 0, 0
+            if not r.get("清后再跳过"):
+                r["清后再跳过"] = True
+                return list(NOOP), None
+            return list(NOOP), self._finish("中止", "清掉上方仍上不去")
+        if r["被挡"] and jump_status != "jumped":
+            return list(NOOP), self._finish("中止", "连续没动，判定被挡")
+        if walked >= 0.8 * r["格数"]:
+            return list(NOOP), self._finish("成功")
+        if r["步数"] > r["步数上限"]:
+            return list(NOOP), self._finish("超时")
+        act = list(NOOP)
+        act[0] = 1
+        if self._water_ahead(observation):          # 同一条准心读数顺手判水
+            turned = self._water_turn(observation, r, act)
+            if turned is None:
+                return list(NOOP), self._finish("中止", "前方是水，绕不开")
+            return turned, None
+        return act, None
+
+    def _walk_to_point(self, observation):
+        r = self.run
+        pos = observation["position"]
+        here = (float(pos[0]), float(pos[2]))
+        moved = self._dist(r["上一位置"], here)
+        r["上一位置"] = here
+        tx, tz = r["目标点"]
+        left = math.hypot(tx - here[0], tz - here[1])
+        r["终点误差"] = left
+        if left <= self.TO_POINT_TOL:
+            return list(NOOP), self._finish("成功")
+        # 【水】走点组也必须先查水（[我] 2026-11-26：之前这函数一行水检查都没有，
+        #  W1 扇区走路就是这么走进湖里淹死的）。疑似水 → 低头检查；确认是水 → 停步转 30°。
+        act_w = list(NOOP)
+        if self._water_ahead(observation):
+            out_w = self._water_turn(observation, r, act_w)
+            if out_w is None:
+                # 确认是水 → 先把视角回正这一拍，再结束本组（下一次询问会把"前方是水"给模型）
+                pend = getattr(self, "pending_water", None)
+                self.pending_water = None
+                self.run = None
+                if pend is not None:
+                    return pend, None
+                return list(NOOP), self._finish("中止（水挡路）")
+            return out_w, None
+
+        # 只有「上一步确实在走」时没动才算被挡（纯转头那几步本来就不产生位移）
+        if r.get("上一步走"):
+            r["没动"] = r["没动"] + 1 if moved < self.BLOCK_EPS else 0
+        else:
+            r["没动"] = 0
+        # 走不动 → 复用旧跳跃模块：连续 8 步「前进+起跳」再看 y 净增（**先跳，再判被挡**）
+        jump_act, jump_status = self._jump_step(observation, r)
+        if jump_status == "jumping":
+            return jump_act, None
+        if jump_status == "wall":
+            r["被挡"] = True
+            return list(NOOP), self._finish("中止", "贴住 2 格墙，跳不上去 → 换方向")
+        if jump_status == "failed":
+            a, st = self._clear_above(observation, r)
+            if st in ("aim", "mine", "wait"):
+                return (a if a is not None else list(NOOP)), None
+            r["没动"], r["跳"] = 0, 0
+            if not r.get("清后再跳过"):
+                r["清后再跳过"] = True
+                return list(NOOP), None
+            r["被挡"] = True
+            return list(NOOP), self._finish("中止", "清掉上方仍上不去")
+        if jump_status == "jumped":
+            r["没动"] = 0
+        if r["没动"] >= self.BLOCK_STEPS:
+            r["被挡"] = True
+            return list(NOOP), self._finish("中止", "连续没动，判定被挡")
+        if r["步数"] > self.TO_POINT_MAX:
+            return list(NOOP), self._finish("超时")
+        want = math.degrees(math.atan2(-(tx - here[0]), tz - here[1])) % 360.0
+        dyaw = self._wrap(want - observation["orientation"]["yaw"])
+        act = list(NOOP)
+        bins = self._turn_bins(dyaw)
+        r["上一步走"] = abs(dyaw) <= 15.0
+        if abs(dyaw) > 15.0:
+            act[4] = 12 + max(-2, min(2, bins))     # >45° 先转 90°、15~45° 先转
+            return act, None
+        act[0] = 1                                   # ≤15° 边走边修
+        if abs(dyaw) > self.TURN_TOL:
+            act[4] = 12 + max(-1, min(1, bins))
+        if self._water_ahead(observation):           # 同一条准心读数顺手判水
+            turned = self._water_turn(observation, r, act)
+            if turned is None:
+                return list(NOOP), self._finish("中止", "前方是水，绕不开")
+            return turned, None
+        return act, None
+
+    def _look_round(self, observation):
+        r = self.run
+        cur = observation["orientation"]
+        base = r["基准朝向"]
+        if r["序号"] >= len(self.SCAN_RAYS):
+            # 扫完回正：朝向回基准、俯仰回平视（跟矿道「回平视」同一个习惯）
+            dyaw = self._wrap(base - cur["yaw"])
+            act = list(NOOP)
+            if abs(dyaw) > self.TURN_TOL:
+                act[4] = 12 + self._turn_bins(dyaw)
+            if abs(cur["pitch"]) > self.TURN_TOL:
+                act[3] = 12 + max(-12, min(12, int(round(-cur["pitch"] / self.TURN_STEP))))
+            if act[3] != 12 or act[4] != 12:
+                return act, None
+            return list(NOOP), self._finish("成功")
+        dyaw_bins, pitch_deg = self.SCAN_RAYS[r["序号"]]
+        # 射线方位是**相对基准朝向**的，所以每步都按「基准 + 偏移」算还差多少
+        want_yaw = (base + dyaw_bins * self.TURN_STEP) % 360.0
+        dyaw = self._wrap(want_yaw - cur["yaw"])
+        want_pitch_bins = int(round((pitch_deg - cur["pitch"]) / self.TURN_STEP))
+        act = list(NOOP)
+        if abs(dyaw) > self.TURN_TOL:
+            act[4] = 12 + self._turn_bins(dyaw)
+        if want_pitch_bins != 0:
+            act[3] = 12 + max(-12, min(12, want_pitch_bins))
+        if act[3] != 12 or act[4] != 12:
+            return act, None
+        hit = observation.get("crosshair_hit") or {}
+        r["读数"].append({
+            "方位档": dyaw_bins, "俯仰": pitch_deg,
+            "方块": hit.get("block_name"), "距离": hit.get("block_distance"),
+            "格": (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                   hit.get("traced_block_z")),
+        })
+        r["序号"] += 1
+        return list(NOOP), None
+
+    def _clear_one(self, observation):
+        r = self.run
+        hit = observation.get("crosshair_hit") or {}
+        cell = (hit.get("traced_block_x"), hit.get("traced_block_y"), hit.get("traced_block_z"))
+        same = cell[0] is not None and (int(cell[0]), int(cell[1]), int(cell[2])) == r["起始格"]
+        if same:
+            r["消失计数"] = 0
+            act = list(NOOP)
+            act[5] = 3                   # 攻击
+            if r["步数"] > r["步数上限"]:
+                return list(NOOP), self._finish("超时", "打了 26 步还在")
+            return act, None
+        r["消失计数"] += 1
+        if r["消失计数"] >= self.CLEAR_GONE:
+            return list(NOOP), self._finish("成功", "准心连续两步不再命中该格")
+        if r["步数"] > r["步数上限"]:
+            return list(NOOP), self._finish("超时")
+        return list(NOOP), None
+
+
+# ============ T6 · W1 分扇区探索（2026-11-25 树阶段重写第 3 批）============
+class Explorer:
+    """W1 探索：360° 分扇区，按「探索度低 + 无水 + 无悬崖」选方向；不设步数上限，用半径扩张。
+
+    扇区：均分 **12 个 30°**（数量待 [我] 拍板，改 SECTORS 即可；8 个 45° 也支持）
+    探索度：该扇区「走过的格数 / 目标格数」，目标格数 = 20 × (半径档/40)
+    选方向打分（10 分制之外的单一口径，方便手算）：
+        score = 100×(1−探索度) + 15×(从没选过) − 30×有水 − 45×有悬崖 − 10×选过次数 − 20×是上一次那个
+    半径扩张：40 → 60 → 80 格；条件是**所有未放弃扇区**探索度都 ≥0.8（不是按步数）。
+    """
+
+    SECTORS = 12
+    # 每圈比上一圈远 40 格：视野有效半径约 35~45 格，圈距 <40 会大量重复走同一片。
+    # 不设上限：没有树就一圈一圈往外扩（[我] 2026-11-25 定），看到树立刻转 W2。
+    RADII = (40.0, 80.0, 120.0, 160.0, 200.0, 240.0)
+    CELL_TARGET = 20.0       # 半径 40 格时，一个扇区走过 20 格就算「探过」
+    EXPAND_AT = 0.8
+    SKIP_MAX = 4             # 同一方向连续失败几次才「暂时跳过」（不是永久放弃）
+    CLIFF_NAMES = ("悬崖", "裂谷", "峡谷底")
+
+    def __init__(self, origin=None, world=None):
+        self.origin = origin
+        self.world = world          # 可选：给 T1 地图，用来按「格层危险置信」扣分
+        self.level = 0
+        self.last = None
+        self.sectors = [{"序号": i, "方位": i * (360.0 / self.SECTORS),
+                         "走过": 0.0, "选过": 0, "水": False, "悬崖": False, "放弃": False}
+                        for i in range(self.SECTORS)]
+        self.skips = {}          # 每个方向连续失败次数（只降权/暂时跳过，不永久放弃）
+
+    # ---------- 方位 ----------
+    def sector_of(self, px, pz):
+        if self.origin is None:
+            return 0
+        b = WorldMap.bearing(px, pz, self.origin[0], self.origin[1])
+        return int(b // (360.0 / self.SECTORS)) % self.SECTORS
+
+    def target_cells(self):
+        return self.CELL_TARGET * (self.RADII[self.level] / 40.0)
+
+    def progress(self, s):
+        return min(1.0, s["走过"] / self.target_cells())
+
+    # ---------- 打分与选择 ----------
+    def danger_penalty(self, s):
+        """这个扇区方向上的「危险格置信」越高，扣分越多（[我] 2026-11-25）。
+
+        只扣分、不永久放弃：本地的危险格只是「那一格不能踩」，不等于整片不能走；
+        真要走不动，由组内的「走不动→跳→中止」去兜。
+        """
+        if self.world is None or self.origin is None:
+            return 0.0
+        r = self.RADII[self.level] * 0.3
+        ang = math.radians(s["方位"])
+        px = self.origin[0] - math.sin(ang) * r
+        pz = self.origin[1] + math.cos(ang) * r
+        return min(40.0, 8.0 * self.world.danger_near(px, pz, 8.0))
+
+    def water_penalty(self, s):
+        """这个方向上的「水格」越多，扣分越多（[我] 2026-11-26：水改成格级统计，不用扇形）。
+
+        只影响"选哪个方向"，**不再拿它判"这条路不能走"** —— 能不能迈步由每步的准心读数决定。
+        """
+        if self.world is None or self.origin is None:
+            return 0.0
+        r = self.RADII[self.level] * 0.3
+        ang = math.radians(s["方位"])
+        px = self.origin[0] - math.sin(ang) * r
+        pz = self.origin[1] + math.cos(ang) * r
+        return min(30.0, 5.0 * self.world.water_near(px, pz, 8.0))
+
+    def score(self, s):
+        sc = 100.0 * (1.0 - self.progress(s))
+        if s["选过"] == 0:
+            sc += 15.0
+        if s["水"]:
+            sc -= 30.0
+        if s["悬崖"]:
+            sc -= 45.0
+        sc -= 10.0 * s["选过"]
+        sc -= self.danger_penalty(s)
+        sc -= self.water_penalty(s)
+        if self.last is not None and s["序号"] == self.last:
+            sc -= 20.0           # 别原地打转
+        return sc
+
+    def pick(self):
+        """挑一个方向。**永远不返回 None**：全跳过/全放弃都会先重置再挑（绝不原地空转）。"""
+        live = [s for s in self.sectors if not s["放弃"]]
+        if not live:
+            for s in self.sectors:            # 全被放弃了 → 重置，重新再来
+                s["放弃"] = False
+            self.skips = {}
+            live = list(self.sectors)
+        fresh = [s for s in live if self.skips.get(s["序号"], 0) < self.SKIP_MAX]
+        if not fresh:
+            self.skips = {}                   # 全被临时跳过 → 清空跳过标记
+            fresh = live
+        return max(fresh, key=lambda s: (self.score(s), -s["序号"]))
+
+    def note_soft(self, idx, why=""):
+        """某个方向这次不行 → **只记次数、降权**，不永久放弃（[我] 2026-11-26）。
+
+        连续 SKIP_MAX 次不行才「暂时跳过」；扩圈或全跳过时会自动清零。
+        """
+        n = self.skips.get(idx, 0) + 1
+        self.skips[idx] = n
+        return {"扇区": idx, "次数": n, "跳过": n >= self.SKIP_MAX, "原因": why}
+
+    def note_choice(self, s):
+        s["选过"] += 1
+        self.last = s["序号"]
+
+    def note_cells(self, idx, cells):
+        """这个扇区又走了多少格；顺带检查要不要半径扩张。"""
+        self.sectors[idx]["走过"] += float(cells)
+        return self.expand_if_done()
+
+    def note_forbidden(self, idx, why=""):
+        self.sectors[idx]["放弃"] = True
+        return {"扇区": idx, "放弃": True, "原因": why}
+
+    # ---------- 半径扩张 ----------
+    def should_expand(self):
+        live = [s for s in self.sectors if not s["放弃"]]
+        return bool(live) and all(self.progress(s) >= self.EXPAND_AT for s in live)
+
+    def expand_if_done(self):
+        if not self.should_expand():
+            return False
+        if self.level + 1 >= len(self.RADII):
+            return False        # 已到 80 格上限
+        self.level += 1
+        self.skips = {}            # 扩圈后把"暂时跳过"清零（新一圈重新看）
+        return True
+
+    # ---------- 从地图标「水 / 悬崖」 ----------
+    def mark_from_world(self, world, step=None):
+        """在每个扇区中段取一个采样点，落在水面/悬崖面上就打标记（只认快照字段）。"""
+        if world is None or self.origin is None:
+            return 0
+        n = 0
+        r = self.RADII[self.level] * 0.5
+        for s in self.sectors:
+            ang = math.radians(s["方位"])
+            px = self.origin[0] - math.sin(ang) * r
+            pz = self.origin[1] + math.cos(ang) * r
+            faces = world.faces_at(px, pz, step=step, include_expired=True)
+            water = any(f["类别"] == "水" for f in faces)
+            cliff = any(f["类别"] == "地形" and any(nm in f["候选"] for nm in self.CLIFF_NAMES)
+                        for f in faces)
+            if water and not s["水"]:
+                s["水"], n = True, n + 1
+            if cliff and not s["悬崖"]:
+                s["悬崖"], n = True, n + 1
+        return n
+
+    def summary(self):
+        live = [s for s in self.sectors if not s["放弃"]]
+        done = sum(1 for s in live if self.progress(s) >= self.EXPAND_AT)
+        return (f"探索：半径档 {self.RADII[self.level]:.0f} 格、扇区 {done}/{len(live)} 探过、"
+                f"放弃 {len(self.sectors) - len(live)} 个")
+
+
+# ============ T11 · W2 直奔（基础版；2026-11-25 树阶段重写第 3 批）============
+class Approach:
+    """W2 直奔（设计稿 §8.2，只做基础版）：朝目标走，每 3 步本地校正一次方位。
+
+    目标点 = 树的扇形面中心（或参照航点），由调用方给。
+    到达判据：走到目标 **3.5 格**以内。
+    被挡（连续 N 步没动）：**左右各试一次**侧移绕行；两次都不行 → 回报「回 W1」（细节后补）。
+    切换判据（§8.3）：模型说看到树、且**随后几拍的方位仍一致**才允许进 W2（见 can_start）。
+    """
+
+    CORRECT_EVERY = 3          # 每 3 步校正一次（设计稿写「每 3~5 步」）
+    ARRIVE_TOL = 1.2           # 距离兜底：只有贴到 1.2 格内才算到（主判据是「准心指到树干」）
+    TURN_TOL = 7.0
+    TURN_STEP = 15.0
+    BLOCK_EPS = 0.05
+    BLOCK_STEPS = 4            # 连续 4 步没动 = 被挡
+    SIDE_TRIES = (1, 2)        # 左右各试一次（1 = 左移、2 = 右移）
+    SIDE_STEPS = 4             # 每次侧移走几步
+    MAX_STEPS = 500
+    PITCH_SWEEP = (0.0, 15.0, 30.0)   # 靠近时每 3 步换一个俯仰档扫视（让准心扫过树干）
+
+    def __init__(self):
+        self.run = None
+
+    @staticmethod
+    def can_start(bearings, tol=7.0):
+        """切换判据：模型说树之后，连续几拍的方位差都在 tol 内才进 W2。"""
+        if not bearings or len(bearings) < 2:
+            return False
+        base = float(bearings[0])
+        return all(abs((float(b) - base + 540.0) % 360.0 - 180.0) <= tol for b in bearings[1:])
+
+    def start(self, observation, x, z):
+        pos = observation["position"]
+        self.run = {"目标": (float(x), float(z)), "步数": 0, "校正": 0,
+                    "上一位置": (float(pos[0]), float(pos[2])), "没动": 0,
+                    "侧移序号": None, "侧移剩": 0, "试过": [], "结果": None}
+        return True
+
+    def busy(self):
+        return self.run is not None
+
+    def _dist(self, a, b):
+        return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
+
+    def _finish(self, result, note=""):
+        r = self.run
+        self.run = None
+        return {"组": "W2_Approach", "结果": result, "步数": r["步数"], "校正次数": r["校正"],
+                "试过侧移": list(r["试过"]), "终点误差": round(r.get("终点误差", 0.0), 2),
+                "说明": note}
+
+    def step(self, observation):
+        r = self.run
+        if r is None:
+            return list(NOOP), None
+        r["步数"] += 1
+        pos = observation["position"]
+        here = (float(pos[0]), float(pos[2]))
+        moved = self._dist(r["上一位置"], here)
+        r["上一位置"] = here
+        tx, tz = r["目标"]
+        left = math.hypot(tx - here[0], tz - here[1])
+        r["终点误差"] = left
+        # [我] 2026-11-26：**结束条件改成「准心指到树干」**，不是"走到附近"。
+        # 只要准心命中木头（wood/log/log2）就算到位，剩下的交给砍树逻辑。
+        hit_now = observation.get("crosshair_hit") or {}
+        if hit_now.get("block_name") in WOODS:
+            return list(NOOP), self._finish("到达", "准心已指到树干")
+        if left <= self.ARRIVE_TOL:
+            return list(NOOP), self._finish("到达")
+        if r["步数"] > self.MAX_STEPS:
+            return list(NOOP), self._finish("超时")
+
+        # ---- 侧移绕行中 ----
+        if r["侧移剩"] > 0:
+            r["侧移剩"] -= 1
+            act = list(NOOP)
+            act[1] = r["侧移序号"]
+            return act, None
+
+        # ---- 被挡判定（只在确实在迈腿时才累计）----
+        if r.get("上一步走"):
+            r["没动"] = r["没动"] + 1 if moved < self.BLOCK_EPS else 0
+        else:
+            r["没动"] = 0
+        if r["没动"] >= self.BLOCK_STEPS:
+            if len(r["试过"]) >= len(self.SIDE_TRIES):
+                return list(NOOP), self._finish("回W1", "左右各试一次仍被挡")
+            side = self.SIDE_TRIES[len(r["试过"])]
+            r["试过"].append("左" if side == 1 else "右")
+            r["侧移序号"], r["侧移剩"], r["没动"] = side, self.SIDE_STEPS, 0
+            act = list(NOOP)
+            act[1] = side
+            return act, None
+
+        want = math.degrees(math.atan2(-(tx - here[0]), tz - here[1])) % 360.0
+        dyaw = (want - observation["orientation"]["yaw"] + 540.0) % 360.0 - 180.0
+        act = list(NOOP)
+        bins = max(-12, min(12, int(round(dyaw / self.TURN_STEP))))
+        # 靠近时**每 3 步换一个俯仰档扫一下**（0° / 15° / 30°），让准心迟早扫到树干。
+        # [我] 2026-11-26：目标点只是"方位"，不是"落脚点"；结束靠"准心指到木头"。
+        sweep = self.PITCH_SWEEP[(r["步数"] // self.CORRECT_EVERY) % len(self.PITCH_SWEEP)]
+        pb_sweep = EnvPerception.pitch_action(observation, sweep)
+        if pb_sweep != 12:
+            act[3] = pb_sweep
+        if abs(dyaw) > 15.0:
+            r["上一步走"] = False
+            act[4] = 12 + max(-2, min(2, bins))     # 先转再走
+            return act, None
+        act[0] = 1
+        r["上一步走"] = True
+        r["校正"] += 1 if r["步数"] % self.CORRECT_EVERY == 0 else 0    # 每 3 步记一次校正
+        if abs(dyaw) > self.TURN_TOL:
+            act[4] = 12 + max(-1, min(1, bins))     # 小偏差边走边修
+        return act, None
+
+
+# ============ T12 · 树阶段总装（把零件串起来；开关 TREE_V2 默认关）============
+class TreeAttendant:
+    """树阶段总装：快照 → 地图 → 航点 → 扇区探索 → W2 直奔。
+
+    只接管「空手 → 走到树 3.5 格内」这一段；**走到树旁就 finished=True**，
+    把控制权交回旧的 S0/S1（砍树、捡拾沿用已验证的代码，不动它）。
+    水/悬崖/防摔仍由本地守：水的判定在技能层前置里，悬崖在每步 FallGuard 里。
+    """
+
+    SEG_WALK = 12.0        # 每段走 12 格（≈55 步，落在动作组 60 步上限内），连走到本圈半径
+    TURN_TOL = 7.0         # 视角到位判据（度）
+    # 靠近后的「高精度寻找」参数（[我] 2026-11-26 定：走几步扫一次）
+    SCAN_DIRS = (0, 1, 2, 3, 4, 5, 6, 7)      # 8 个方向（每次 45°）
+    SCAN_PITCHES = (-15.0, 0.0, 15.0, 30.0, 45.0)   # 5 个俯仰档（脚前~头顶都扫）
+    SCAN_TOL = 7.0                            # 对准判据
+    SCAN_ROUNDS = 5                           # 最多扫几轮
+    WALK_STEPS_PER_ROUND = 18                 # 轮与轮之间走多少步（≈4 格）
+    W2_SNAP = 3.0                             # W2/高精度寻找期间：**每 3 格拍一次快照**
+    W2_ASK_MAX_PER_TREE = 12                  # 每棵树最多问几次
+    W2_ASK_BUDGET = 250                       # 整局 W2 调用硬上限（官方 300，留余量）
+    CALL_BUDGET = 250                         # **整局总调用硬上限**（快照 + W2 询问，官方 300）
+    # 动作组（[我] 2026-11-26）：模型选的是「一个完整动作」，本地执行到底再问下一次
+    #   0 前进一格 / 1 左移一格 / 2 右移一格 / 3 前进+跳（上一格台阶）
+    #   4 左转 30° / 5 右转 30° / 6 左转 90° / 7 右转 90°
+    W2_GROUPS = {0: "前进一格", 1: "左移一格", 2: "右移一格", 3: "前进+跳",
+                 4: "左转30°", 5: "右转30°", 6: "左转90°", 7: "右转90°",
+                 8: "左转15°", 9: "右转15°",
+                 10: "抬头15°", 11: "低头15°", 12: "回平视",
+                 13: "破坏挡准心的树叶"}       # 仅在瞄准阶段、准心命中 leaves 时允许（v2 B5）
+    W2_MOVE_GROUPS = (0, 1, 2, 3)             # 会移动的组：需要判「落到的那一格」安不安全
+    W2_PITCH_GROUPS = (10, 11)                # 俯仰组：用完自动回平视
+    NEAR_MID_MAX = 14.0                       # 距离档**中点** ≤ 这个值才算"模型说很近"
+    # （实测档位会被收缩/融合成 (5.88,13.72) 这类值，用中点判才不会误判成"还不够近"）
+
+    def __init__(self, ask, set_phase=None, chop=None):
+        self.ask = ask                     # ask(prompt, image) -> 文本
+        self.set_phase = set_phase         # 通知 Agent 的旧阶段机切阶段（交接砍树时用）
+        self.chop = chop                   # **直接调用砍树模块**（不依赖阶段机分派）
+        self.chop_owned = False            # 当前是否由砍树模块（S2/S3/CLEAR/PICK）掌控
+        self.world = WorldMap()
+        self.sch = SnapshotScheduler()
+        self.wps = Waypoints(self.world)
+        self.ex = Explorer(None, self.world)
+        self.sk = Skills(self.world)
+        self.act_sk = Skills(self.world)   # W2 专用执行器（执行模型选的动作组，与 W1 互不干扰）
+        self.ask_total = 0                 # W2 一共问了几次模型（硬上限 W2_ASK_BUDGET）
+        self.ap = Approach()
+        self.finished = False              # True = 原木够了，整段树阶段结束
+        self.handoff = False               # True = 现在交给旧逻辑砍这棵树
+        self.logs_at_handoff = 0           # 交出去时的原木数（用来判「砍完了」）
+        self.handoff_steps = 0
+        self.target = None                 # 树的面
+        self.yaw_track = []                # 最近几拍「树」的方位（给 can_start 用）
+        self.confirm_stage = None          # 看到树后的「走 5 步再复核」流程
+        self.force_snapshot = False        # 强制立刻拍一次（复核用，不受间隔限制）
+        self.guard_prev_y = None
+        self.blocked_pitch = 0             # 连续被判「前方是悬崖」的拍数（≤3）
+        self.w1_sector = None              # 当前正在走的扇区（None = 还没选）
+        self.w1_lock = None                # 锁定的扇区（选定后就一路走完这一圈，不再每拍重选）
+        self.w1_accum = 0.0                # 这个扇区本圈已走了多少格
+        self.w1_fails = 0                  # 这个扇区连续几次没走动
+        self.prev_xz = None                # 上一步位置（算累计里程，给快照间隔用）
+        self.cliff_scan = 0                # 悬崖处已转了几拍（8 拍 = 一圈）
+        self.cliff_cooldown = 0            # 找路冷却：冷却期内不再拦前进，让 W1 真走
+        self.water_fails = {}              # 每个扇区「这条路线穿水」的次数
+        self.aim_tree = False              # 到附近后「高精度寻找树干」的阶段
+        self.approach_trunk = False        # 锁到树干后「走到它旁边」的阶段
+        self.trunk = None                  # 锁到的树干格坐标
+        self.target_band = None            # 目标树面在最新快照里的距离档（判定"很近"用）
+        self._near_push_unused = 0        # 旧"沿方位前推"约定已删除（v2 第 5 条 B3）
+        self.w2 = None                     # W2（API 选动作）的滚动状态
+        self.target_yaw = None             # 目标树的方位（W2 交给 API 用）
+        self.aim_tries = 0
+        self.scan_rounds = 0
+        self.scan_i = 0
+        self.scan_base = 0.0
+        self.walk_left = 0
+        self.last_look_down = -100     # 上次「低头复核」的步号（限频用）
+        self.init_base = None          # 建初图的起始朝向
+        self.init_i = 0                # 建初图已扫几拍
+        self.init_readings = []        # 建初图的 16 条读数（要随快照发给 API）
+        self.init_x = None             # 建初图时的位置（建树面用）
+        self.init_z = None
+        self.init_done = False         # 建初图是否已完成
+        self._last_block_name = None   # 上一拍准心命中的方块名（突变触发器用）
+        self._block_chg = 0            # 连续突变的次数
+        self._stuck_steps = 0          # 连续没位移的步数（卡住触发器用）
+        self._tree_claimed = False     # 上一份快照是否说"有树"（先验证伪用）
+        self._last_biome = None        # 上一次快照报的当前群系（群系变化触发器用）
+        self.step_no = 0                   # 记步号（写地图用）
+        self.shots = 0
+        self.log = []
+
+    def _say(self, line):
+        self.log.append(line)
+        print(f"[TREE] {line}", flush=True)
+
+    # ---------- 开销观察：这一步要不要问快照 ----------
+    @staticmethod
+    def _face_dist(px, pz, bx, bz):
+        """人到「方块表面」的水平距离（[我] 2026-11-26 明确：不算到中心）。
+
+        方块在 (bx,bz) 占 x∈[bx,bx+1]、z∈[bz,bz+1]，中心是 +0.5。
+        所以先算到中心的差，再减去 0.5（走到方块外缘），小于 0 取 0。
+        """
+        dx = abs(float(px) - (float(bx) + 0.5)) - 0.5
+        dz = abs(float(pz) - (float(bz) + 0.5)) - 0.5
+        return math.hypot(max(0.0, dx), max(0.0, dz))
+
+    def _seed_tree_from_init(self):
+        """建初图里**已经看到树干** → 直接建「树面」并切 W2，不要再去 W1 扇区探索 40 格。
+        （[我] 2026-11-26：开局明明一堆树，就该直接进 W2 靠近。）
+        """
+        for rd in self.init_readings:
+            if rd.get("方块") in WOODS and rd.get("距离") is not None:
+                d = float(rd["距离"])
+                band = "近" if d <= 12 else ("中" if d <= 28 else "远")
+                lo, hi = WorldMap.BAND_RANGE[band]
+                face = self.world.add_face(
+                    "障碍", "树", 8, float(rd["方向"]) % 360.0, 10.0, lo, hi,
+                    self.step_no, (float(self.init_x or 0.0), float(self.init_z or 0.0)))
+                self._tree_claimed = True
+                self._say(f"建初图已看到树干（{rd['方向']:.0f}° {d:.1f}m）→ 建树面，直接进 W2 靠近")
+                near = self._nearest_tree((float(self.init_x or 0.0), 0.0, float(self.init_z or 0.0)))
+                if near is not None:
+                    self._say("已锁定最近的树 → W2")
+                else:
+                    # 兜底：直接拿这个树面的方位当目标，**照样进 W2**（地图更新在 W2 里继续做）
+                    self.target = (float(self.init_x or 0.0) + math.sin(math.radians(float(rd["方向"]))) * d,
+                                   float(self.init_z or 0.0) + math.cos(math.radians(float(rd["方向"]))) * d)
+                    self.target_yaw = float(rd["方向"]) % 360.0
+                    self.target_band = (lo, hi)
+                    self._say(f"建初图的树面直接当目标（{self.target_yaw:.0f}°）→ 进 W2（地图在 W2 里继续更新）")
+                return face
+        return None
+
+    def _border_question(self):
+        """设计稿 §5.2：**问当前群系**（格层字段之一）+ 交界槽位（交界以后再说）"""
+        return ("\n\n【额外必答两项】\n"
+                '1. 当前群系：填 `"群系": "森林|平原|雪原|山地|沙漠|沼泽|海洋…"`（只能填一个）；\n'
+                '2. 群系交界：填 `"交界": {"是": false}` 或 '
+                '`"交界": {"是": true, "群系": ["A","B"], "方位": 角度}`。\n')
+
+    def _init_scan_step(self, observation):
+        """**建初图**（设计稿 §3 第②步）：本地 8 向 × 2 俯仰扫一圈近场（约 16 步）。
+
+        读数**全部记下来**，随后随快照一起发给 API（[我] 2026-11-26：读数必须传给 API）。
+        返回 (动作, 是否扫完)。
+        """
+        if self.init_base is None:
+            self.init_base = float(observation["orientation"]["yaw"])
+            self.init_i = 0
+            self.init_x = float(observation["position"][0])      # 建初图时的位置（建树面用）
+            self.init_z = float(observation["position"][2])
+        d = self.init_i % 8
+        pitch = (0.0, 45.0)[self.init_i // 8]
+        want = (self.init_base + d * 45.0) % 360.0
+        dyaw = (want - observation["orientation"]["yaw"] + 540.0) % 360.0 - 180.0
+        pb = EnvPerception.pitch_action(observation, pitch)
+        act = list(NOOP)
+        if abs(dyaw) > 7.0:
+            act[4] = 12 + max(-3, min(3, int(round(dyaw / 15.0)) or (1 if dyaw > 0 else -1)))
+            return act, False
+        if pb != 12:
+            act[3] = pb
+            return act, False
+        hit = observation.get("crosshair_hit") or {}
+        self.init_readings.append({
+            "方向": round(want, 0), "俯仰": pitch,
+            "方块": hit.get("block_name") or "打空",
+            "距离": None if hit.get("block_distance") is None else round(float(hit["block_distance"]), 2),
+            "格": (hit.get("traced_block_x"), hit.get("traced_block_y"), hit.get("traced_block_z")),
+        })
+        self.init_i += 1
+        return act, self.init_i >= 16
+
+    def _init_digest(self):
+        """建初图的 16 条读数 → **只给"坐标 + 方向"**（v2 第 4 条 A0）。
+
+        方块语义交给"按方向要字段"那一步（感知调用）去回答，这里不预判。
+        """
+        if not self.init_readings:
+            return ""
+        rows = []
+        for r in self.init_readings:
+            g = r.get("格") or (None, None, None)
+            if g[0] is None:
+                rows.append(f"{r['方向']:.0f}°/俯{r['俯仰']:.0f}°: 无命中")
+            else:
+                rows.append(f"{r['方向']:.0f}°/俯{r['俯仰']:.0f}°: 格({int(g[0])},{int(g[1])},{int(g[2])})")
+        return ("\n\n【开局建初图：本地 8 向 × 2 俯仰扫到的坐标与方向（绝对方位）】\n"
+                + "；".join(rows) + "\n")
+
+    def _map_digest(self):
+        """把本地已积累的地图信息压成一段，**每次快照都随 prompt 一起发给 API**
+        （[我] 2026-11-26：快照不只是"再看一眼画面"，还要带上本地已知的图）。
+
+        方位全部用**绝对方位**（客观世界朝向）；需要相对时才由调用方减去当前朝向。
+        """
+        cells = self.world.cells
+        water = sum(1 for c in cells.values() if c.get("水置信"))
+        danger = sum(1 for c in cells.values() if int(c.get("危险置信") or 0) >= 2)
+        walls = sum(1 for c in cells.values() if c.get("mark") == "二格墙")
+        trees = []
+        for f in self.world.faces:
+            if f["类别"] == "障碍" and "树" in f["候选"]:
+                trees.append(f"{f['中心方位']:.0f}°(带 {f['半径带'][0]:.0f}~{f['半径带'][1]:.0f}"
+                             f"，第{f.get('同向次数', 1)}次)")
+        trees = trees[:6]
+        return (
+            "\n\n【本地已积累的地图（绝对方位；0°=+z 正南，90°=+x 正东）】\n"
+            f"已探格子 {len(cells)} 个：水 {water}、危险/悬崖 {danger}、两格墙 {walls}\n"
+            f"已确认的树面（绝对方位/半径带/确认次数）：{'；'.join(trees) if trees else '暂无'}\n"
+        )
+
+    def _snapshot(self, observation):
+        # 【总调用预算】快照 + W2 询问合计到 CALL_BUDGET 就不再拍快照（沿用旧图）
+        # （[我] 2026-11-26：上一局 356 次超限，就是因为只限了 W2、没限快照）
+        if self.shots + self.ask_total >= self.CALL_BUDGET:
+            if not getattr(self, "_budget_warned", False):
+                self._budget_warned = True
+                self._say(f"调用已达预算 {self.CALL_BUDGET}（快照 {self.shots} + 询问 "
+                          f"{self.ask_total}）→ 停止快照，只用本地图")
+            # 【必须推进调度器】否则 anchor 一直是 None → 每拍都判"开局"要拍快照，
+            # 白白占住预算、日志刷屏（[我] 2026-11-26：out68 里 75 次快照全是"开局"）
+            pp = observation["position"]
+            self.sch.anchor = (float(pp[0]), float(pp[2]))
+            self.sch.odometer = 0.0
+            self.sch.pending = None
+            return
+        pos = observation["position"]
+        image = observation.get("image_jpeg_base64") or ""
+        # [我] 2026-11-26：**每次快照都把本地地图一起给 API**
+        text = self.ask(SNAPSHOT_PROMPT + self._init_digest() + self._map_digest()
+                        + self._border_question(), image)
+        self.shots += 1
+        parsed = parse_snapshot(text)
+        # 【当前群系】写进格层（格子的属性之一）；群系变了 → 触发一次快照（设计稿 §5.1 第⑤条）
+        mb = re.search(r'"群系"\s*:\s*"([^"]{1,20})"', str(text))
+        if mb:
+            biome_now = mb.group(1).strip()
+            self.world.note_cell(int(math.floor(float(pos[0]))),
+                                 int(math.floor(float(pos[2]))),
+                                 observation.get("step") or self.step_no,
+                                 biome=biome_now)
+            if self._last_biome and biome_now != self._last_biome:
+                self.sch.pending = f"进新群系（{self._last_biome} → {biome_now}）"
+            self._last_biome = biome_now
+        # 【群系交界】设计稿 §5.2 的第 1 个独立槽位：模型回「交界=是」→ 在面层打「交界带」标记
+        if "交界" in str(text) and "是" in str(text):
+            yaw_now = float(observation["orientation"]["yaw"])
+            self.world.add_face("地形", "交界带", 6, yaw_now, 35.0, 5.0, 60.0,
+                                observation.get("step") or self.step_no,
+                                (float(pos[0]), float(pos[2])), border=True)
+            self._say("快照说这里有群系交界 → 面层已打「交界带」标记")
+        if parsed is None:
+            self.sch.note_shot(pos, observation.get("step"), empty=True)   # 解析失败：沿用旧图
+            self._say(f"快照解析失败，沿用旧地图（{self.world.summary()}）")
+            return
+        faces = snapshot_faces(parsed, observation["orientation"]["yaw"],
+                               observation.get("step") or 0, (pos[0], pos[2]))
+        for f in faces:
+            self.world.add_face(f["类别"], f["名字"], f["权重"], f["中心方位"], f["张角"],
+                                f["半径带"][0], f["半径带"][1], f["步号"], f["原点"],
+                                border=f.get("交界", False), width=f.get("宽度"))
+        empty = not parsed["看到"]
+        self.sch.note_shot(pos, observation.get("step"), empty=empty,
+                           changed=bool(parsed.get("交界")))
+        self._say(self.sch.history[-1][1] if self.sch.history else "快照完成")
+        item = self.wps.add_from_relation(parsed, observation.get("step") or 0, (pos[0], pos[1]))
+        if item is not None:
+            self._say(f"关系航点：{item['参照']}（目标点 {item['目标点'][0]:.0f},"
+                      f"{item['目标点'][1]:.0f}）")
+        self.ex.mark_from_world(self.world, step=observation.get("step"))
+        self._look_for_tree(parsed, observation)
+
+    def _nearest_tree(self, pos):
+        """在已确认的树面里挑**离我最近的那一棵**（[我] 2026-11-26 明确）。
+
+        每张树面用「原点 + 中心方位 × 半径带中点」估一个落点，取距离最小的。
+        """
+        best = None
+        for f in self.world.faces:
+            if f["类别"] != "障碍" or "树" not in f["候选"]:
+                continue
+            if f.get("同向次数", 0) < 2:
+                continue
+            ang = math.radians(f["中心方位"])
+            mid = (f["半径带"][0] + f["半径带"][1]) / 2.0
+            px = f["原点"][0] - math.sin(ang) * mid
+            pz = f["原点"][1] + math.cos(ang) * mid
+            d = math.hypot(px - float(pos[0]), pz - float(pos[2]))
+            # 【精度红线】[我] 2026-11-26：8 格内才算事实，**禁止用 8 格外的数据判"能不能去"**。
+            # 所以只在目标 ≤8 格时才用地图风险做过滤；远处一律不否（避免"避开真树"）。
+            if d <= 8.0:
+                mx = (float(pos[0]) + px) / 2.0
+                mz = (float(pos[2]) + pz) / 2.0
+                risk = self.world.water_near(mx, mz, 3.0) + 2 * self.world.danger_near(mx, mz, 3.0)
+                if risk >= 6:
+                    continue
+            if best is None or d < best[0]:
+                best = (d, px, pz, f)
+        return best
+
+    def _look_for_tree(self, parsed, observation):
+        """看到树 → 写进面层（0.6 新 / 0.4 旧 融合抖动）；同一棵树被**两次**确认后才去直奔。
+
+        [我] 2026-11-25 实战教训：模型给的方位每拍差 14~17.5°（水平档位本身就是 17.5° 一档），
+        拿原始读数比「≤7°」永远不成立 → 会一直"再走 5 步看一次"。所以判据改用**面层同向次数**。
+        """
+        for item in parsed.get("看到", []):
+            if item["名字"] != "树":
+                continue
+            pos = observation["position"]
+            yaw = (observation["orientation"]["yaw"] % 360.0
+                   + item["水平"] * SNAPSHOT_FOV_HALF) % 360.0
+            band = item["远近"]
+            r_lo, r_hi = WorldMap.BAND[band]
+            self.yaw_track = (self.yaw_track + [yaw])[-5:]
+            face = self.world.add_face("障碍", "树", item["权重"] or 6, yaw,
+                                       WorldMap.SPAN[item["规模"]], r_lo, r_hi,
+                                       self.step_no, (pos[0], pos[2]))
+            self._tree_claimed = True      # 给「先验被证伪」触发器用
+            self._say(f"看到树：方位 {yaw:.0f}°、{band}（约 {(r_lo + r_hi) / 2:.0f} 格）"
+                      f"｜树面第 {face['同向次数']} 次、置信 {face['置信']}")
+            if face["同向次数"] >= 2:
+                near = self._nearest_tree(pos)
+                if near is None:
+                    near = (0.0, face["原点"][0], face["原点"][1], face)
+                d_near, nx, nz, nf = near
+                self.target = (nx, nz)
+                self.target_yaw = nf["中心方位"]
+                self.target_band = tuple(nf["半径带"])
+                self.w2 = None                     # 换树 → 节流计数清零，重新开始问
+                self.veto_count = 0
+                self.confirm_stage = None
+                self._say(f"树面确认 {face['同向次数']} 次 → 取**最近的一棵**："
+                          f"约 {d_near:.0f} 格，距离档 {nf['半径带']}，"
+                          f"目标点 ({nx:.0f},{nz:.0f})")
+            elif self.confirm_stage is None:
+                self.confirm_stage = "TURN"      # 第一次看到：先转过去、走 5 格、再看一眼
+            return
+
+    def _cliff_step(self, observation, pos):
+        """本地悬崖：只把「准心命中的那一格」记成危险格（带置信），然后转 45° 找能走的方向。
+
+        [我] 2026-11-25 定：
+          · 本地读数只证明**那一格**不能踩 → 只标格，不画区域（区域级判断交给 API 快照的面层）
+          · 转一圈（8 × 45°）都找不到能走的方向 → 该方向降权、冷却 20 拍，**交给 W1 真去走**
+        """
+        g = FallGuard.check(observation, self.guard_prev_y)
+        cell = g.get("格")
+        if cell and cell[0] is not None:
+            self.world.note_cell(int(cell[0]), int(cell[2]), self.step_no,
+                                 danger=1, mark="危险")
+            self.world.note_cell(int(cell[0]), int(cell[2]), self.step_no)
+            if self.cliff_scan == 0:
+                self._say(f"悬崖：把格子 {cell} 记成危险（置信+1，只标格不画区域）")
+        self.cliff_scan += 1
+        if self.cliff_scan >= 8:
+            self.cliff_scan = 0
+            self.cliff_cooldown = 20
+            self._say("转一圈都是崖 → 这方向降权、冷却 20 拍，交给 W1 自己走")
+            self.target = None
+            if self.w1_sector is not None:
+                self.ex.note_soft(self.w1_sector, "一圈都是悬崖")
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+            return list(NOOP)
+        act = list(NOOP)
+        act[4] = 12 + 3                    # 右转 45°，下一拍再测
+        return act
+
+    # ---------- 主循环 ----------
+    @staticmethod
+    def _log_count(observation):
+        n = 0
+        for row in (observation.get("inventory") or []):
+            if row.get("item_id") in ("log", "log2"):
+                n += int(row.get("quantity", 0) or 0)
+        return n
+
+    def _resume(self, observation):
+        """砍完一棵 → 回到新链路继续找下一棵（以当前位置为新探索圆心）。
+
+        [我] 2026-11-25：**不追掉落物** —— 掉落点可能在水里或崖下，硬追会溺水/掉崖；
+        这片森林树很密，多砍一棵更划算（路过往返时仍会自动拾取）。
+        """
+        pos = observation["position"]
+        logs = self._log_count(observation)
+        # [我] 2026-11-26：这棵树还有没有木头，交给旧逻辑的 S3 自己循环判断
+        # （它会"砍完一块 → 检查下方 → 再找上方"），这里不抢控制权。
+        self.handoff = False
+        self.chop_owned = False        # 砍树模块交还控制权（回平视等又归新链路管）
+        self.finished = False
+        self.target = None
+        self.confirm_stage = None
+        self.aim_tree = False
+        self.approach_trunk = False
+        self.trunk = None
+        self.target_band = None
+        self.near_push = 0      # 已废弃（v2 删除"沿方位前推"），保留变量避免旧引用
+        self.target_yaw = None
+        self.w2 = None
+        self.sch.set_phase_interval(self.W2_SNAP)   # 就地扫视找木头 → 每 3 格一拍快照
+        self.ap = Approach()
+        self.w1_sector, self.w1_accum, self.w1_lock, self.w1_fails = None, 0.0, None, 0
+        self.ex = Explorer((pos[0], pos[2]), self.world)
+        self.sch.reset(None)               # anchor=None → 下一步立刻拍一次
+        # [我] 2026-11-26：**不再就地扫视**（截图已经交给模型，让它在画面里找树）；
+        # 砍完一格直接交回 W2，靠"准心命中 log 立刻接管"这一条兜底。
+        self.aim_tree = False
+        self.aim_tries = 0
+        self.scan_i = 0
+        self.scan_rounds = 0
+        self.walk_left = 0
+        self.scan_base = observation["orientation"]["yaw"]
+        # 日志要按**真实原因**写，不许一律写"砍完一棵"（[我] 2026-11-26：上局 20 次全是超时）
+        if logs > getattr(self, "logs_at_handoff", 0):
+            self._say(f"砍到了（原木 {logs}/{NEED_LOGS}）→ 交回 W2 继续找")
+        else:
+            self._say(f"交接{self.handoff_steps}拍没砍到任何木头（原木仍 {logs}/{NEED_LOGS}）"
+                      f"→ 收回控制权，回 W2 换目标")
+
+    def _w2_map_text(self, observation, r=5):
+        """把 W1 攒的**附近格子地图**按「上=前」摆好，整块交给模型自己看（[我] 2026-11-26 要求）。
+
+        11×11 格，行列相对**当前朝向**：最上面那行是正前方，中间是 "@"（你）。
+        字符：`.` 没探过 / `o` 走过且安全 / `w` 水 / `#` 危险格（坠落风险≥2） / `@` 你
+        """
+        pos = observation["position"]
+        yaw = math.radians(float(observation["orientation"]["yaw"]))
+        px, pz = float(pos[0]), float(pos[2])
+        fx, fz = -math.sin(yaw), math.cos(yaw)      # 前
+        rx, rz = -math.cos(yaw), -math.sin(yaw)     # 右（yaw 增大 = 右转）
+        rows = []
+        for fwd in range(r, -r - 1, -1):
+            line = []
+            for side in range(-r, r + 1):
+                qx = px + fx * fwd + rx * side
+                qz = pz + fz * fwd + rz * side
+                cx, cz = int(math.floor(qx)), int(math.floor(qz))
+                ch = "."
+                cell = self.world.cells.get((cx, cz)) or {}
+                if cell.get("水置信"):
+                    ch = "w"
+                elif cell.get("mark") == "二格墙":
+                    ch = "X"
+                elif int(cell.get("危险置信") or 0) >= 2:
+                    ch = "#"
+                elif cell.get("走过"):
+                    ch = "o"
+                if fwd == 0 and side == 0:
+                    ch = "@"
+                line.append(ch)
+            rows.append("".join(line))
+        return "\n".join(rows)
+
+    def _w2_scan_dirs(self, observation):
+        """按 8 个方向查地图风险（水 / 危险格），给模型「哪边能走」（[我] 2026-11-26 要求）。
+
+        只在问模型的那一拍算，不额外花步数；每个方向探 2/4/6 格。
+        """
+        pos = observation["position"]
+        yaw = float(observation["orientation"]["yaw"])
+        px, pz = float(pos[0]), float(pos[2])
+        safe, risky = [], []
+        for k in range(8):
+            deg = (k * 45) % 360
+            ang = math.radians(yaw + k * 45.0)
+            bad = None
+            for d in (2.0, 4.0, 6.0):
+                qx = px - math.sin(ang) * d
+                qz = pz + math.cos(ang) * d
+                if self.world.water_near(qx, qz, 1.5):
+                    bad = f"水({d:.0f}格)"
+                    break
+                if self.world.danger_near(qx, qz, 1.5) >= 2:
+                    bad = f"险({d:.0f}格)"
+                    break
+            if bad:
+                risky.append(f"{deg}°{bad}")
+            else:
+                safe.append(f"{deg}°")
+        return safe, risky
+
+    def _w2_risk_line(self, observation):
+        """把 W1 攒下来的风险信息**按方向**报给 W2 的模型（不是只报数量）。"""
+        safe, risky = self._w2_scan_dirs(observation)
+        if not risky:
+            return "8 个方向都还没发现水/悬崖（地图信息少，按画面走）"
+        return (f"相对当前朝向，**能走** {', '.join(safe) if safe else '无'}；"
+                f"**有风险** {', '.join(risky)}")
+
+    def _w2_veto(self, act, observation):
+        """本地兜底：模型仍选了「有风险方向」的动作 → 改成朝**最近的干净方向**走。
+
+        不再机械转 90°；而且把「哪边说能走」一并记住，下一拍喂回模型（让它自己换路线）。
+        """
+        if act is None:
+            return act, False
+        idx = next((k for k, v in self.W2_ACTIONS.items() if v == act), None)
+        if idx not in (0, 1, 2, 4):          # 前进 / 左移 / 右移 / 前进+跳 才审
+            return act, False
+        safe, risky = self._w2_scan_dirs(observation)
+        hit = observation.get("crosshair_hit") or {}
+        pos = observation["position"]
+        water_ahead = hit.get("block_name") in Skills.WATER_NAMES
+        danger_ahead = self.world.danger_near(float(pos[0]), float(pos[2]), 2.5) >= 2
+        # 前方这一格本身是水/危险 才否决；地图上"别处有风险"不影响这一步
+        if not (water_ahead or danger_ahead):
+            return act, False
+        yaw = float(observation["orientation"]["yaw"])
+        best = None
+        for s in safe:
+            deg = float(str(s).split("°")[0])
+            delta = (deg - yaw + 540.0) % 360.0 - 180.0
+            if best is None or abs(delta) < abs(best):
+                best = delta
+        if best is None:
+            best = 90.0
+        self.w2 = self.w2 or {}
+        self.w2["veto_note"] = (
+            f"上一步你想往前方走，但前方是{'水' if water_ahead else '悬崖/危险格'}，已被否决；"
+            f"地图显示能走的方向有 {', '.join(safe) if safe else '（暂无）'}，请换个方向")
+        self.veto_count = getattr(self, "veto_count", 0) + 1
+        if self.veto_count <= 5 or self.veto_count % 50 == 0:
+            self._say(f"W2 否决「前进」：前方是{'水' if water_ahead else '悬崖/危险格'}"
+                      f" → 改朝最近的干净方向（{best:+.0f}°），第 {self.veto_count} 次")
+        turn = list(NOOP)
+        bins = max(-3, min(3, int(round(best / 15.0))) or (1 if best > 0 else -1))
+        turn[4] = 12 + bins
+        return turn, True
+
+    def _w2_veto(self, act, observation):
+        """本地可否决 API 的动作（W1 的风险信息用在 W2 上）。
+
+        规则：模型想「前进/前跳/侧移」但前方就是水或高置信危险格 → 否决这次动作，
+                改成转向（挑远离风险的一侧），并把否决理由留到下一次 prompt。
+        返回 (最终动作, 是否被否决)。
+        """
+        if act is None:
+            return act, False
+        idx = next((k for k, v in self.W2_ACTIONS.items() if v == act), None)
+        if idx not in (0, 1, 2, 4):          # 前进 / 左移 / 右移 / 前进+跳 才审
+            return act, False
+        hit = observation.get("crosshair_hit") or {}
+        pos = observation["position"]
+        water_ahead = hit.get("block_name") in Skills.WATER_NAMES
+        danger_ahead = self.world.danger_near(float(pos[0]), float(pos[2]), 3.0) >= 2
+        if not (water_ahead or danger_ahead):
+            return act, False
+        why = "水" if water_ahead else "悬崖/危险格"
+        self.w2 = self.w2 or {}
+        self.w2["veto_note"] = f"上一步你想往前走，但本地地图显示前面是{why}，已被否决"
+        self.veto_count = getattr(self, "veto_count", 0) + 1
+        if self.veto_count <= 5 or self.veto_count % 50 == 0:
+            self._say(f"W2 否决「前进」：前方是{why}（第 {self.veto_count} 次）")
+        turn = list(NOOP)
+        turn[4] = 12 + 3 if water_ahead else 12 - 3    # 水往右绕、危险往左绕
+        return turn, True
+
+    def _w2_api(self, observation):
+        """W2「靠近树」交回 API（[我] 2026-11-26 明确：靠近树本来就该由模型选动作）。
+
+        本地只上报事实：方位差、距离档、准心方块与距离、上一步位移 + 11×11 本地地图；
+        模型选的是**一个完整动作组**（前进一格 / 左移一格 / 右移一格 / 前进+跳 / 转 30°/转 90°），
+        本地把这个动作组执行到底（可能 8~20 步）再问下一次 —— 不是每 2 步问一次。
+        """
+        r = self.w2 or {"n": 0, "exec": None, "moved": 0.0, "last_pos": None,
+                        "asks": 0, "veto_note": None, "need_level": False}
+        self.w2 = r
+        pos = observation["position"]
+        if r["last_pos"] is not None:
+            r["moved"] = abs(pos[0] - r["last_pos"][0]) + abs(pos[2] - r["last_pos"][1])
+        r["last_pos"] = (pos[0], pos[2])
+        # ① 正在执行上一回选的动作组 → 继续把它走完（走完才问下一次）
+        ex = self.act_sk
+        ex.w2 = r          # 让技能层（水检查）能把"前方是水"这条事实写回 W2 状态
+        # 「贴脸的两格高墙」是**本地判定的不可走格**：标进地图（X），并在 prompt 里告知模型
+        if self.sk._two_block_wall(observation):
+            hit0 = observation.get("crosshair_hit") or {}
+            fx, fz = hit0.get("traced_block_x"), hit0.get("traced_block_z")
+            if fx is not None:
+                self.world.note_cell(int(fx), int(fz), observation.get("step") or 0,
+                                     danger=3, mark="二格墙")
+                r["wall_note"] = f"前方 ({int(fx)},{int(fz)}) 是两格高、跳不过去（已在地图上标 X）"
+        if ex.busy():
+            act, rep = ex.step(observation)
+            if rep is None:
+                return act
+            r["last_rep"] = f"{r.get('group', '?')}→{rep['结果']}"
+            # 记录"上两次决策 + 实际结果"，下一次询问时一并给模型（v2 第 5 条 B1）
+            hist = r.get("hist") or []
+            hist.append(f"{r.get('group', '?')} → {rep['结果']}"
+                        f"（走 {rep.get('实际走格', 0):.1f} 格）")
+            r["hist"] = hist[-2:]
+            r["group"] = None
+            if rep["结果"] in ("中止", "超时"):
+                r["stuck_groups"] = r.get("stuck_groups", 0) + 1
+        r["n"] += 1
+        if r.get("need_level") and not ex.busy():
+            r["need_level"] = False           # 抬头/低头用完了 → 自动回平视
+            r["group"] = "回平视(自动)"
+            return self._w2_pitch_act(observation, 0.0)
+        if r.get("asks", 0) >= self.W2_ASK_MAX_PER_TREE \
+                or (self.shots + self.ask_total) >= self.CALL_BUDGET:
+            # 预算用尽 → 本地兜底：直奔目标方位
+            return self._w2_fallback(observation)
+        # 【A 方案：不停顿】上一组刚走完 → 先**接着续做同一组**（继续走一格），
+        # 把"问模型"挪到组起步之后再问，机器人不会站着等
+        # （[我] 2026-11-26 选 A：问模型期间按上一组继续走）
+        if r.get("group") is None and r.get("last_idx") is not None \
+                and not ex.busy() and not getattr(self, "_w2_ask_pending", False) \
+                and r.get("last_rep", "").endswith("成功"):
+            if self._w2_start_group(int(r["last_idx"]), observation, r):
+                self._w2_ask_pending = True
+                act, rep = self.act_sk.step(observation)
+                return act
+        self._w2_ask_pending = False
+        r["asks"] = r.get("asks", 0) + 1
+        self.ask_total = getattr(self, "ask_total", 0) + 1
+        yaw = observation["orientation"]["yaw"]
+        # [我] 2026-11-26：还没锁定树时也要交给 API（找树归 API），此时没有目标方位
+        if self.target_yaw is None:
+            delta = 0.0
+        else:
+            delta = (self.target_yaw - yaw + 540.0) % 360.0 - 180.0
+        band = self.target_band or (0.0, 99.0)
+        hit = observation.get("crosshair_hit") or {}
+        self._w2_hit = hit
+        name = hit.get("block_name") or "打空"
+        dist = hit.get("block_distance")
+        fine_now = ((hit.get("block_name") in WOODS)
+                    or (((self.target_band or (99.0, 99.0))[0]
+                         + (self.target_band or (99.0, 99.0))[1]) / 2.0 <= self.NEAR_MID_MAX)
+                    or (self.trunk is not None))
+        prompt = (
+            "你在 Minecraft 里（下面是**你当前的第一人称画面截图**）。只输出一个 JSON，不要解释。\n"
+            "**你的任务：看画面，自己找出最近的一棵树的树干，朝它走过去**，"
+            "直到树干在画面里占得足够大、准心能对上它。不要挖方块。\n"
+            "**先判断树干在画面哪一侧**（left 左 / center 中 / right 右），再决定动作："
+            "**树在画面边缘（左/右）→ 先转 15~30 度让树移到画面中间，再前进**（不要看着边缘就往前冲）；"
+            "树在正前方 → 前进。动作组可以连续组合使用（例如先转 30° 再前进一格）。\n"
+            # 【事实：你在哪、朝哪】模型能看坐标才能自己判断怎么绕（[我] 2026-11-26 指出）
+            f"你当前位置 x={float(pos[0]):.1f} y={float(pos[1]):.1f} z={float(pos[2]):.1f}，"
+            f"朝向 {float(observation['orientation'].get('yaw', 0.0)):.0f}°，"
+            f"俯仰 {float(observation['orientation'].get('pitch', 0.0)):.0f}°；\n"
+            f"准心命中 {name}" + (f" @ {float(dist):.2f} 米" if dist is not None else "") + "；\n"
+            + ("**注意：正前方这一格是水**（本地低头确认过，已记在地图上）—— 请你自己决定怎么绕开。\n"
+               if r.get("wet_note") else "")
+            + f"上一步位移 {r['moved']:.2f} 格。\n"
+            + (f"**上一回合你选了「{r.get('last_group') or '（无）'}」，实际结果："
+               f"{r.get('last_rep') or '（无）'}**\n" if r.get("last_group") else "")
+            + (f"注意：{r.get('edit_note')}\n" if r.get("edit_note") else "")
+            + (f"{self._w2_fine_note()}\n")
+            + ("**你在哪一档**：\n"
+               "  · 远/中档 → 用「调整视角 + 移动动作」靠近树（多前进/侧移，必要时转向），反复看截图。\n"
+               "  · 近档   → **站定**，只用转向/抬头低头把准心瞄准树干 log；"
+               "瞄准过程中若准心被树叶挡住，才允许用 13 号破坏该树叶。\n"
+               "  · 抬头/低头（10/11）只有在画面地形是**上坡/下坡**时才用；其它情况保持平视。\n")
+            + (("**你上两次的决策与结果**：\n" + "".join(
+                f"  · {h}\n" for h in (r.get("hist") or []))) if r.get("hist") else "")
+            + ("**注意：每个动作组会在接下来 8~20 步内持续执行**（前进一格 ≈ 8 步、跳一次 ≈ 8 步、"
+               "转 30° ≈ 2 步）。所以请给**方向性**指令，不要用微调代替前进。\n")
+            + ("**注意：你思考/回复的这一秒里，机器人会按上一组动作继续走 1 格**（不会站着等）。"
+               "所以请把指令当「下一步还要走」来给，不要指望它停在原地。\n")
+            + ("本地地图（W1 探索攒的，**最上面一行是正前方**，@ 是你在的位置；"
+               "`.` 没探过 / `o` 走过且安全 / `w` 水 / `#` 坠落风险 / "
+               "`X` 两格高跳不过去（本地判定，别往那儿走））：\n")
+            + f"{self._w2_map_text(observation)}\n"
+            + (f"注意：{r.get('veto_note')}。\n" if r.get("veto_note") else "")
+            + (f"注意：{r.get('wall_note')}。\n" if r.get("wall_note") else "")
+            + "可选动作组 id（只有移动和看，没有挖）。**每个 id 的实际效果**：\n"
+            "0 前进一格：沿你现在的朝向**走 1 格**（位置会变，视角不变，约 8 步）\n"
+            "1 左移一格 / 2 右移一格：**平移 1 格**，朝向不变（位置变、视角不变）\n"
+            "3 前进+跳一格：跳过**一格高**的台阶（两格高的墙跳不过去，别浪费）\n"
+            "4 左转30 / 5 右转30 / 6 左转90 / 7 右转90：**原地转身**（位置完全不变！只改朝向）\n"
+            "8 左转15 / 9 右转15：原地微调朝向 15 度（位置不变）\n"
+            "10 抬头15 / 11 低头15：**只改视角上下**（位置和朝向都不变）\n"
+            "12 回平视：把视角恢复到水平\n"
+            "**注意：4~12 都不会让你移动**。想靠近树必须用 0/1/2/3。\n"
+            "地图怎么读：11 行 11 列，**每格就是 1 格的方块**；`@` 是你自己（第 6 行第 6 列）；"
+            "最上面一行 = 你正前方 5 格处，最下面一行 = 身后 5 格，最左一列 = 左手边 5 格，"
+            "最右一列 = 右手边 5 格。`.` 是没探过的地方。\n"
+            '只输出 JSON，例如 {"id": 0}')
+        text = ""
+        try:
+            # 【重要】必须把当前帧截图交给模型，否则它看不到树、只能猜（[我] 2026-11-26 指出漏了）
+            text = self.ask(prompt, observation.get("image_jpeg_base64") or "") or ""
+        except Exception as exc:
+            self._say(f"W2 问模型失败 {type(exc).__name__}: {exc} → 先前进")
+        m = re.search(r'"id"\s*:\s*(\d+)', str(text))
+        idx = int(m.group(1)) if m else 0
+        if idx not in self.W2_GROUPS:
+            idx = 0
+        # [我] 2026-11-26：**不再把微调改成前进** —— 只在 prompt 里告诉模型"到近再微调"。
+        band0 = self.target_band or (99.0, 99.0)
+        hit_now = (observation.get("crosshair_hit") or {}).get("block_name")
+        fine = (hit_now in WOODS) or ((band0[0] + band0[1]) / 2.0 <= self.NEAR_MID_MAX) \
+            or (self.trunk is not None)
+        # [我] 2026-11-26 指出：不要硬把转向改前进（那会造成"转→改前进→被挡→再转"的旋转）。
+        # 只把"转不移动"这条事实告诉模型，动作由它自己组合。
+        self._say(f"[W2P] 方位差{delta:+.0f}° 档{band0[0]:.0f}-{band0[1]:.0f} "
+                  f"{'可微调' if fine else '还没到近'} 准心={name} "
+                  f"上一组={r.get('last_group') or '-'}/{r.get('last_rep') or '-'} "
+                  f"→ 模型选 {idx}({self.W2_GROUPS.get(idx, '?')})")
+        r["last_idx"] = idx
+        r.pop("veto_note", None)
+        # ② 模型选了一个动作组 → 本地把它执行到底
+        (safe, risky) = self._w2_scan_dirs(observation)
+        yaw = float(observation["orientation"]["yaw"])
+        px, pz = float(pos[0]), float(pos[2])
+        # 俯仰类：直接一步到位；抬头/低头之后**自动回平视**（[我] 2026-11-26 要求）
+        if idx in (10, 11, 12):
+            if idx == 10:
+                deg = max(-60.0, float(observation["orientation"]["pitch"]) - 15.0)
+            elif idx == 11:
+                deg = min(60.0, float(observation["orientation"]["pitch"]) + 15.0)
+            else:
+                deg = 0.0
+            r["need_level"] = idx in self.W2_PITCH_GROUPS
+            r["group"] = self.W2_GROUPS[idx]
+            return self._w2_pitch_act(observation, deg)
+        if idx in self.W2_MOVE_GROUPS:
+            # 判「这一步会落到哪一格」安不安全（不是看脚下那一格）
+            fx, fz = -math.sin(math.radians(yaw)), math.cos(math.radians(yaw))
+            rx, rz = -math.cos(math.radians(yaw)), -math.sin(math.radians(yaw))
+            if idx == 1:
+                tx, tz = px - rx, pz - rz
+            elif idx == 2:
+                tx, tz = px + rx, pz + rz
+            else:
+                tx, tz = px + fx, pz + fz
+            cell = self.world.cells.get((int(math.floor(tx)), int(math.floor(tz)))) or {}
+            # 水只认「格级」证据（走过/准心确认过的那一格）。
+            # 扇形（wet_face）只用于方向降权，**不参与封路**（[我] 的规矩；用了会每步判水）
+            land_wet = bool(cell.get("水置信")) or \
+                self.world.water_near(tx, tz, 1.2) > 0
+            land_danger = int(cell.get("危险置信") or 0) >= 2 or \
+                self.world.danger_near(tx, tz, 1.2) >= 2
+            if land_wet or land_danger:
+                self.veto_count = getattr(self, "veto_count", 0) + 1
+                best, best_abs = 90.0, 999.0
+                for s in safe:
+                    deg = float(str(s).split("°")[0])
+                    d2 = (deg - yaw + 540.0) % 360.0 - 180.0
+                    if abs(d2) < best_abs:
+                        best, best_abs = d2, abs(d2)
+                why = "水" if land_wet else "悬崖/坠落风险"
+                r["veto_note"] = (f"上一回想「{self.W2_GROUPS[idx]}」，但落点 ({tx:.0f},{tz:.0f}) "
+                                  f"是{why}，已被否决；地图上能走的方向有 "
+                                  f"{', '.join(safe) if safe else '（暂无）'}")
+                self._say(f"W2 否决「{self.W2_GROUPS[idx]}」：落点是{why} → 改朝最近的干净方向"
+                          f"（{best:+.0f}°），第 {self.veto_count} 次")
+                if self.veto_count >= 3:
+                    self._say(f"同一棵树连续被否决 {self.veto_count} 次 → 放弃它，回 W1")
+                    self.veto_count = 0
+                    self.target = self.target_yaw = self.target_band = None
+                    self.aim_tree = self.approach_trunk = False
+                    self.trunk = None
+                    self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                    self.sch.set_phase_interval(None)
+                    return list(NOOP)
+                idx = 9 if best > 0 else 8          # 右转 15° / 左转 15°（细调绕行）
+        started = self._w2_start_group(idx, observation, r)
+        if not started:
+            # 执行器可能卡在"忙"状态 → 强制清空，并本地前进一拍，绝不返回 NOOP 空转
+            self.act_sk.run = None
+            r["noop_streak"] = r.get("noop_streak", 0) + 1
+            if r["noop_streak"] <= 3 or r["noop_streak"] % 100 == 0:
+                hh = observation.get("crosshair_hit") or {}
+                self._say(f"W2 动作组启动失败（第 {r['noop_streak']} 次，"
+                          f"动作={self.W2_GROUPS.get(idx, '?')}，"
+                          f"准心={hh.get('block_name') or '打空'}，"
+                          f"脚下是水?={not self._water_ok(float(pos[0]), float(pos[2]))}）"
+                          f"→ 清空执行器，本地先前进")
+            if r["noop_streak"] > 40:
+                self._say("W2 连续启动失败 40 次 → 放弃这棵树，回 W1")
+                r["noop_streak"] = 0
+                self.target = self.target_yaw = self.target_band = None
+                self.aim_tree = self.approach_trunk = False
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                self.sch.set_phase_interval(None)
+            act = list(NOOP)
+            act[0] = 1
+            return act
+        act, rep = self.act_sk.step(observation)
+        if rep is not None:
+            r["last_rep"] = f"{self.W2_GROUPS[idx]}→{rep['结果']}"
+            r["group"] = None
+        return act
+
+    def _w2_fine_note(self):
+        """精细调控（15°/俯仰）的门槛说明：**树干已经在画面里足够大**才允许（[我] 2026-11-26）。
+
+        本地没有"画面占比"这个量，用"准心命中树干且距离 ≤3.5 米"近似（树干占画面约 30%+）。
+        """
+        hit = getattr(self, "_w2_hit", None) or {}
+        name = hit.get("block_name")
+        dist = hit.get("block_distance")
+        near_trunk = (name in WOODS) and dist is not None and float(dist) <= 3.5
+        if near_trunk:
+            return "树干已经在画面里很大了 → 现在可以用 8~12 微调准心（抬头/低头/15° 细调）。"
+        return ("树干在画面里还小 → **先走过去**（0/1/2/3），别用 8~12 微调；"
+                "等你走到树干占画面明显变大、准心能对上它时再微调。")
+
+    def _w2_start_group(self, idx, observation, r):
+        """把模型选的动作组交给动作执行器（[我] 2026-11-26：一组到底再问下一次）。"""
+        pos = observation["position"]
+        yaw = float(observation["orientation"]["yaw"])
+        px, pz = float(pos[0]), float(pos[2])
+        right = (-math.cos(math.radians(yaw)), -math.sin(math.radians(yaw)))
+        if idx == 0:
+            ok = self.act_sk.start("Walk_forward", observation, 格数=1)
+        elif idx == 13:
+            # 【13 号：破坏挡准心的树叶】只有瞄准阶段、准心命中 leaves 时才允许（v2 第 5 条 B5）
+            h13 = observation.get("crosshair_hit") or {}
+            if h13.get("block_name") not in LEAVES or h13.get("traced_block_x") is None:
+                return False
+            cell13 = (int(h13["traced_block_x"]), int(h13["traced_block_y"]),
+                      int(h13["traced_block_z"]))
+            self._say("模型选 13 号：破坏挡准心的树叶")
+            ok = self.act_sk.start("Clear_one", observation, cell=cell13)
+        elif idx == 1:
+            ok = self.act_sk.start("Strafe", observation, 方向=1)     # 纯左移，不改朝向
+        elif idx == 2:
+            ok = self.act_sk.start("Strafe", observation, 方向=2)     # 纯右移，不改朝向
+        elif idx == 3:
+            ok = self.act_sk.start("Walk_forward", observation, 格数=1.2)   # 内部会跳
+        elif idx == 4:
+            ok = self.act_sk.start("Turn_to", observation, 方位=(yaw - 30.0) % 360.0)
+        elif idx == 5:
+            ok = self.act_sk.start("Turn_to", observation, 方位=(yaw + 30.0) % 360.0)
+        elif idx == 6:
+            ok = self.act_sk.start("Turn_to", observation, 方位=(yaw - 90.0) % 360.0)
+        elif idx == 7:
+            ok = self.act_sk.start("Turn_to", observation, 方位=(yaw + 90.0) % 360.0)
+        elif idx == 8:
+            ok = self.act_sk.start("Turn_to", observation, 方位=(yaw - 15.0) % 360.0)
+        else:
+            ok = self.act_sk.start("Turn_to", observation, 方位=(yaw + 15.0) % 360.0)
+        r["group"] = self.W2_GROUPS[idx]
+        r["last_group"] = self.W2_GROUPS[idx]
+        return bool(ok)
+
+    def _w2_pitch_act(self, observation, deg):
+        """把俯仰调到绝对角度 deg（正=低头），一个动作搞定。"""
+        act = list(NOOP)
+        act[3] = EnvPerception.pitch_action(observation, deg)
+        return act
+
+    def _w2_fallback(self, observation):
+        """调用用尽/预算满了 → 本地兜底：朝目标方位直走（不再问模型）。"""
+        if not self.act_sk.busy():
+            self.act_sk.start("Walk_forward", observation, 格数=1)
+        act, rep = self.act_sk.step(observation)
+        return act
+
+    def step(self, observation):
+        if self.finished:
+            return None
+        logs = self._log_count(observation)
+        if logs >= NEED_LOGS:
+            self.finished = True
+            self._say(f"原木 {logs}/{NEED_LOGS} 已够 → 树阶段结束，交回旧逻辑做木制合成")
+            return None
+        if self.handoff:
+            if logs > self.logs_at_handoff \
+                    or self.handoff_steps > getattr(self, "handoff_cap", 240):
+                if self.handoff_steps > 8:
+                    self._say(f"砍树结束（步 {self.handoff_steps}，原木 {logs}/{NEED_LOGS}）→ 回 W2/A")
+                # C4：复位平视与目标
+                self._pitch_restore = True
+                self.chop_owned = False
+                self.handoff = False
+                self.sk.run = None
+                self._resume(observation)
+            else:
+                self.handoff_steps += 1
+                # C 模块（技能层 Chop）：没启动就启动，然后每拍推进
+                if not self.sk.busy():
+                    cell_c = self.trunk or self.target
+                    if not cell_c or None in tuple(cell_c)[:3]:
+                        # 没有有效目标格 → 不许启动（之前传 None 进去直接把 agent 崩掉）
+                        self.handoff = False
+                        self.chop_owned = False
+                        self.trunk = None
+                        self._say("砍树没有有效目标格 → 放弃这棵树，回 A")
+                        return [1, 0, 0, 12, 12, 0, 0, 0]
+                    if not self.sk.start("Chop", observation, cell=cell_c):
+                        self.handoff = False
+                        self.chop_owned = False
+                        self._say("砍树模块启动失败 → 放弃这棵树，回 A")
+                        self.target = self.trunk = None
+                        return [1, 0, 0, 12, 12, 0, 0, 0]
+                act_c, rep_c = self.sk.step(observation)
+                if rep_c is not None:
+                    self._say(f"砍树模块结束：{rep_c['结果']}（原木 {logs}/{NEED_LOGS}）")
+                    self._pitch_restore = True
+                    self.chop_owned = False
+                    self.handoff = False
+                    self._resume(observation)
+                return act_c
+        # 【快照 5 个「立刻回 25 格」触发器】设计稿 §5.1（[我] 2026-11-26 要求补全）
+        pos = observation["position"]
+        self.step_no = observation.get("step") or self.step_no
+        self.world.now = self.step_no          # 给「200 步保质期」用
+        hit_t = observation.get("crosshair_hit") or {}
+        name_t = hit_t.get("block_name") or "打空"
+        # 【冷却】触发器必须限频：**每隔 ≥3 格才允许再触发一次，同一原因 ≥20 步才重复**
+        # （[我] 2026-11-26：不加冷却时"卡住 2 步"每两拍触发一次，快照冲到 720 次）
+        cool_ok = self.sch.odometer >= 3.0
+        cool = getattr(self, "_trig_cool", {})
+        self._trig_cool = cool
+
+        def _fire(reason):
+            if not cool_ok or self.sch.pending:
+                return
+            if self.step_no - cool.get(reason, -999) < 20:
+                return
+            cool[reason] = self.step_no
+            self.sch.pending = reason
+
+        # ① 卡住 2 步：**锁存**——卡住只触发一次，脱困（重新走动）后才解锁
+        #    （[我] 2026-11-26：不允许每两拍重复触发）
+        if self.prev_xz is not None:
+            moved_t = abs(pos[0] - self.prev_xz[0]) + abs(pos[2] - self.prev_xz[1])
+            self._stuck_steps = getattr(self, "_stuck_steps", 0) + 1 if moved_t < 0.1 else 0
+        if getattr(self, "_stuck_steps", 0) >= 2:
+            if not getattr(self, "_stuck_fired", False):
+                self._stuck_fired = True
+                _fire("卡住 2 步")
+        else:
+            self._stuck_fired = False      # 走动起来了 → 解锁
+        # ② 地形/方块突变（准心方块名连续两拍都变）
+        if self._last_block_name and name_t != self._last_block_name:
+            self._block_chg = getattr(self, "_block_chg", 0) + 1
+            if self._block_chg >= 2:
+                _fire("地形/方块突变")
+                self._block_chg = 0
+        else:
+            self._block_chg = 0
+        self._last_block_name = name_t
+        # ③ 先验被证伪：上回报了树，但走了 12 格还没有目标
+        if self.target is None and self._tree_claimed and self.sch.odometer > 12.0:
+            self._tree_claimed = False
+            _fire("先验被证伪（说好的树没找到）")
+        # ⑤ 进新群系（群系是格层属性，快照回答后比对；不再用"地板高度跳变"这种代理判据）
+        self.guard_prev_y = float(pos[1])
+        self.prev_xz = (float(pos[0]), float(pos[2]))          # 给「200 步保质期」用
+        # 【建初图】开局先本地 8 向 × 2 俯仰扫一圈（约 16 步），读数随快照传给 API
+        if not self.init_done:
+            act, done = self._init_scan_step(observation)
+            if done:
+                self.init_done = True
+                self._seed_tree_from_init()
+                self.sch.pending = "建初图完成（16 条读数已就绪）"
+                self._say(f"建初图完成：{len(self.init_readings)} 条读数 → 下一步随快照发给 API")
+            return act
+        # 【自动回平视】模型/检查把视角压低了就必须抬起来，否则每次截图全是脚下
+        # （[我] 2026-11-26：截图信息大部分是脚下 = 看不到树）。挖树交接期间不干预（S3 要仰头瞄上方块）
+        pitch_now = float((observation.get("orientation") or {}).get("pitch", 0.0))
+        # 砍树模块（S2/S3/CLEAR/PICK）自己管视角 —— 这里绝不干预（[我] 2026-11-26）
+        chop_owns = getattr(self, "chop_owned", False) or self.handoff \
+            or bool(getattr(self, "below_cell", None)) \
+            or bool(getattr(self.sk, "checking_water", False))
+        # 【快照报过水 → 主动低头防水】带冷却：查过一次要等 40 拍才再查，
+        # 否则每拍都"有水→低头"刷屏（v2 实测：日志被这句刷满、什么都不干）
+        if not chop_owns and not getattr(self, "_water_watch", False) \
+                and (self.step_no - getattr(self, "_water_watch_at", -999)) > 40:
+            try:
+                near_water = self.world.water_near(float(pos[0]), float(pos[2]), 8.0) > 0
+            except Exception:
+                near_water = False
+            if near_water:
+                self._water_watch = True
+                self._water_watch_at = self.step_no
+                self._say("附近地图上有水 → 低头查一次（40 拍内不再重复）")
+        if getattr(self, "_water_watch", False) and not chop_owns:
+            self._water_watch = False
+            sk = self.sk
+            if sk is not None and not sk.busy():
+                sk.start("Look_down_water", observation) if hasattr(sk, "start") else None
+            out_w = list(NOOP)
+            out_w[3] = EnvPerception.pitch_action(observation, 45.0)
+            return out_w
+
+        # 【平视判定 —— 唯一一处】（docs/设计-树阶段模块结构v2.md 第 8 条）
+        #  · C 掌控中 / 正在低头检查 → 不干预
+        #  · W2 判"近"（瞄准阶段）      → 不约束（模型自由抬头低头瞄准）
+        #  · W2 远/中                    → 一律平视（模型报上坡/下坡时才允许俯仰，那句写进 prompt）
+        #  · 模型报"看不到树"            → 自动回平视（复位）
+        band_now = self.target_band or (0.0, 99.0)
+        near_now = (band_now[0] + band_now[1]) / 2.0 <= self.NEAR_MID_MAX
+        if abs(pitch_now) > 7.0 and not chop_owns and not near_now:
+            act_p = list(NOOP)
+            act_p[3] = EnvPerception.pitch_action(observation, 0.0)
+            return act_p
+
+        # 【最高优先级：准心在树干上】任何其他分支（树叶、W2、W1）都不许抢。
+        # （[我] 2026-11-26：以前"树叶分支"抢到控制权后，命中树干就再也不生效 →
+        #  出现"指着树干却去挖树叶"，所以把这条提到最前面）
+        hit_top = observation.get("crosshair_hit") or {}
+        if (not self.handoff) and hit_top.get("block_name") in WOODS:
+            cell = (hit_top.get("traced_block_x"), hit_top.get("traced_block_y"),
+                    hit_top.get("traced_block_z"))
+            self.trunk = (int(cell[0]), int(cell[1]), int(cell[2]))
+            if not self.approach_trunk:
+                self.approach_trunk = True
+                self.chop_owned = False        # 树干优先：把"清树叶"那条路让出来
+                self._say(f"准心已指到树干 {self.trunk}（{hit_top.get('block_name')}）"
+                          f"→ 立刻贴近去砍（最高优先级）")
+            # 已经指到树干 → **立刻交接给砍树模块**（[我] 2026-11-26：这种情况就该交接，
+            # 不需要先走到 2.2 格；砍树模块自己会走近/对准/砍）
+            self.approach_trunk = False
+            self.handoff = True
+            self.chop_owned = True
+            self.handoff_cap = 60
+            self.logs_at_handoff = self._log_count(observation)
+            self.handoff_steps = 0
+            # v2：**不再切旧阶段机**（切了就会走旧 s3 的攻击路径；实测 2917 次 set_phase）
+            # 直接进 handoff，由下面的 handoff 分支启动技能层 Chop
+            self._say(f"准心在树干上（{float(hit_top.get('block_distance') or 0):.1f} 格）"
+                      f"→ 启动砍树技能 Chop")
+            return None
+
+        # 【命中木头 → 走近再砍（不用模型）】
+        # 不隔空砍：先接管"贴近到 2.2 格"，再由砍树模块出手（[我] 2026-11-26：要走过去）
+
+        # 【树叶挡路】准心是 leaves：
+        #   · **如果已经知道树干在哪** → 先把准心/身体对准树干（不许先去挖树叶）
+        #   · 只有在完全不知道树干位置时，才交给砍树模块清树叶
+        # （[我] 2026-11-26 明确：画面里同时有树干和树叶时，应该移动准心对准树干，不是挖树叶）
+        if (not self.chop_owned) and not self.handoff \
+                and hit_top.get("block_name") in ("leaves", "leaves2") \
+                and float(hit_top.get("block_distance") or 99) < 3.0:
+            if self.trunk is not None:
+                ybt, pbt = EnvPerception.aim_at(observation, *self.trunk)
+                if ybt != 0 or pbt != 12:
+                    self._say("准心在树叶上，但已知树干位置 → 先把准心对准树干（不挖树叶）")
+                    act_aim = list(NOOP)
+                    act_aim[3] = pbt
+                    act_aim[4] = 12 + max(-12, min(12, int(ybt)))
+                    return act_aim
+            self.chop_owned = True
+            self.handoff = True
+            self.handoff_cap = 60
+            self.logs_at_handoff = self._log_count(observation)
+            self.handoff_steps = 0
+            # v2：不切旧阶段机（切了就走旧 s3）；由 handoff 分支启动 Chop
+            self._say("准心被树叶挡住（<3 米）→ 启动砍树技能处理")
+            return None
+
+        # （旧"命中即接管贴近"分支已删除：v2 里命中树干走上面的最高优先级分支）
+        # 累计里程（绕圈也算），快照间隔按「实际走了多少格」判，不按直线距离
+        if self.prev_xz is not None:
+            self.sch.add_distance(math.hypot(pos[0] - self.prev_xz[0],
+                                             pos[2] - self.prev_xz[1]))
+        self.prev_xz = (pos[0], pos[2])
+        if not self.ex.origin:
+            self.sch.reset(None)            # anchor=None → 第一次必定触发「开局」快照
+            self.ex.origin = (pos[0], pos[2])
+            self._say(f"起手：位置 ({pos[0]:.1f},{pos[2]:.1f})、朝向 "
+                      f"{observation['orientation']['yaw']:.0f}°")
+
+        # 1) 防摔底线：每步都查（不随快照间隔放宽）
+        g = FallGuard.check(observation, self.guard_prev_y)
+        if g["踩空事故"]:
+            self._say(f"踩空！这一步掉了 {g['掉落格数']:.1f} 格")
+        self.guard_prev_y = pos[1]
+        # 打空只报警：**限频**低头复核（[我] 2026-11-26：不限频会和"扫描时回 0°"打架，
+        # 实测在两步之间来回横跳 5600 多步）。
+        if g["需复核"]:
+            pitch = observation["orientation"]["pitch"]
+            if (self.step_no - self.last_look_down > 20) and abs(pitch - 45.0) > self.TURN_TOL:
+                self.last_look_down = self.step_no
+                act = list(NOOP)
+                act[3] = 12 + max(-12, min(12, int(round((45.0 - pitch) / 15.0))))
+                return act
+        if self.cliff_cooldown > 0:
+            self.cliff_cooldown -= 1
+        if not g["可走"] and self.cliff_cooldown == 0:
+            return self._cliff_step(observation, pos)
+        self.blocked_pitch = 0
+
+        # 2) 快照（自适应间隔 + 触发器；「复核树方位」可以强制插一拍）
+        fire, why = self.sch.due((pos[0], pos[2]))
+        if self.force_snapshot:
+            fire, why = True, "复核树方位"
+            self.force_snapshot = False
+        if fire:
+            # 拍快照必须**平视**：低头拍的图看不到树（[我] 2026-11-26：实测低头 15° 占 84.7%，
+            # 截图全是脚下 → 模型永远找不到树）。先抬平，下一拍再拍。
+            if abs(float((observation.get("orientation") or {}).get("pitch", 0.0))) > 7.0:
+                act_lv = list(NOOP)
+                act_lv[3] = EnvPerception.pitch_action(observation, 0.0)
+                self._say("快照前先回平视（低头拍不到树）")
+                return act_lv
+            self._say(f"触发快照（{why}）")
+            self._snapshot(observation)
+
+        # 3) 看到树之后：先「走 5 步再看一眼」，方位仍一致才进 W2（设计稿 §8.3）
+        if self.confirm_stage == "TURN":
+            if not self.sk.busy():
+                if not self.sk.start("Turn_to", observation, 方位=self.yaw_track[-1]):
+                    self.confirm_stage = None      # 启动失败就别卡着（否则永久 NOOP）
+                    return list(NOOP)
+            act, rep = self.sk.step(observation)
+            if rep is not None:
+                self._say(f"确认①转向完成（{rep['结果']}）→ 前进 5 格")
+                self.confirm_stage = "WALK"
+            return act
+        if self.confirm_stage == "WALK":
+            if not self.sk.busy():
+                if not self.sk.start("Walk_forward", observation, 格数=5):
+                    # [我] 2026-11-26 实测：这里启动失败后仍调 step() → 永久 NOOP 5700 步
+                    self._say("确认②起步失败 → 跳过复核，直接进 W2")
+                    self.confirm_stage = None
+                    return list(NOOP)
+            act, rep = self.sk.step(observation)
+            if rep is not None:
+                self._say(f"确认②走了 {rep['实际走格']} 格（{rep['结果']}）→ 复核一拍")
+                self.confirm_stage = None
+                self.force_snapshot = True
+            return act
+
+        # 3.5) 靠近后**高精度寻找**：走 3 格 → 扫一圈（8 向 × 2 俯仰档）→ 再走…
+        # [我] 2026-11-26：准心射线只有 10 米，必须靠"走近再扫"才能指到树干。
+        if self.aim_tree:
+            hit = observation.get("crosshair_hit") or {}
+            if hit.get("block_name") in WOODS:
+                cell = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+                        hit.get("traced_block_z"))
+                # [我] 2026-11-26：锁到树干后先**走到它旁边**（≤1.5 格）再砍 ——
+                # 这样掉落物就落在脚边、自动入包，不需要"捡"。
+                self.trunk = (int(cell[0]), int(cell[1]), int(cell[2]))
+                self.aim_tree = False
+                self.approach_trunk = True
+                self._say(f"锁到树干 {self.trunk} → 先走到它旁边再砍（掉落物顺手入包）")
+                return list(NOOP)
+            act = list(NOOP)
+            # ① 先走够这一轮的路（3 格 ≈ 14 步）：**朝向必须先对准「快照给的树方位」**，
+            #    不许扫完一圈就顺着当时的朝向乱走（[我] 2026-11-26 明确要求）。
+            if self.walk_left > 0:
+                pos = observation["position"]
+                if self.target is not None:
+                    tx, tz = self.target
+                    want = math.degrees(math.atan2(-(tx - pos[0]), tz - pos[2])) % 360.0
+                    dyaw = (want - observation["orientation"]["yaw"] + 540.0) % 360.0 - 180.0
+                    if abs(dyaw) > 15.0:
+                        act[4] = 12 + max(-2, min(2, int(round(dyaw / 15.0))))
+                        self.aim_tries += 1
+                        return act                  # 先转过去，这一拍不迈腿
+                    if abs(dyaw) > self.SCAN_TOL:
+                        act[4] = 12 + max(-1, min(1, int(round(dyaw / 15.0))))
+                self.walk_left -= 1
+                act[0] = 1
+                self.aim_tries += 1
+                return act
+            # ② 轻量补看：**只扫 3 个方向 × 水平 1 档**（3 拍），不再原地转一整圈
+            #    （[我] 2026-11-26：截图已经交给模型，本地不需要 8×5=40 拍的扫视）
+            d = self.scan_i % 3
+            pitch = 0.0
+            want_yaw = (self.scan_base + (-30.0, 0.0, 30.0)[d]) % 360.0
+            dyaw = (want_yaw - observation["orientation"]["yaw"] + 540.0) % 360.0 - 180.0
+            pb = EnvPerception.pitch_action(observation, pitch)
+            if abs(dyaw) > self.SCAN_TOL or pb != 12:
+                if abs(dyaw) > self.SCAN_TOL:
+                    act[4] = 12 + max(-2, min(2, int(round(dyaw / 15.0)) or (1 if dyaw > 0 else -1)))
+                if pb != 12:
+                    act[3] = pb
+                self.aim_tries += 1
+                return act
+            self.scan_i += 1
+            self.aim_tries += 1
+            if self.aim_tries > 60:
+                self._say("补看 60 拍仍没看到木头 → 放弃这棵，回 W1")
+                self.aim_tree, self.aim_tries = False, 0
+                self.target = None
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                return list(NOOP)
+            if self.scan_i >= 3:
+                self.scan_i = 0
+                self.scan_rounds += 1
+                if self.scan_rounds >= 3:
+                    self._say(f"补看 {self.scan_rounds} 轮仍没木头 → 放弃这棵，回 W1")
+                    self.aim_tree, self.aim_tries = False, 0
+                    self.target = None
+                    self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                    return list(NOOP)
+                self._say(f"第 {self.scan_rounds} 轮补看没木头 → 再往前走 4 格")
+                self.walk_left = self.WALK_STEPS_PER_ROUND
+            return act
+
+        # 3.6) 已锁定树干 → 走到它旁边（≤1.5 格）再交给砍树逻辑
+        if self.approach_trunk and self.trunk is not None:
+            pos = observation["position"]
+            tx, tz = self.trunk[0] + 0.5, self.trunk[2] + 0.5
+            # 用「到树干表面」的距离（不是到方块中心）—— [我] 2026-11-26 明确
+            dist = self._face_dist(pos[0], pos[2], self.trunk[0], self.trunk[2])
+            if dist <= 2.2:
+                # 【交接前必须让准心真的对上树干】否则旧逻辑进 S3 后看到的不是木头，
+                # 会一路 NOOP（[我] 2026-11-26：实测 20 次交接 × 240 拍 ≈ 4800 拍全白烧，
+                # 平台还把这些 NOOP 记成非法动作 3877 个）
+                hit_h = observation.get("crosshair_hit") or {}
+                if hit_h.get("block_name") not in WOODS:
+                    self._aim_before_handoff = getattr(self, "_aim_before_handoff", 0) + 1
+                    yb3, pb3 = EnvPerception.aim_at(observation, *self.trunk)
+                    if (yb3 != 0 or pb3 != 12) and self._aim_before_handoff <= 6:
+                        self._say("交接前先对准树干（准心还没在木头上）")
+                        act_aim = list(NOOP)
+                        act_aim[3] = pb3
+                        act_aim[4] = 12 + max(-12, min(12, int(yb3)))
+                        return act_aim
+                    # 试几次还不对 → 直接交给砍树模块（它会自己继续对/或退回 S0），不再卡在这
+                    self._say(f"对准尝试 {self._aim_before_handoff} 次仍不在木头 → 仍交给砍树模块")
+                self._aim_before_handoff = 0
+                self._say(f"已站到树干旁（{dist:.1f} 格）→ 启动砍树技能 Chop")
+                self.approach_trunk = False
+                self.handoff = True
+                self.logs_at_handoff = self._log_count(observation)
+                self.handoff_steps = 0
+                self.chop_owned = True
+                # v2：不切旧阶段机（切了就走旧 s3），由 handoff 分支启动 Chop；trunk 保留给 Chop 用
+                return None
+            if not self.sk.busy():
+                if not self.sk.start("Walk_to_point", observation, x=tx, z=tz):
+                    # 启动失败必须换方向/放弃这棵，否则「启动→失败→NOOP」死循环
+                    # （[我] 2026-11-26 实测：这里空转 5700 步）
+                    self._say(f"走向树干的起步被拒（目标 {tx:.0f},{tz:.0f}）→ 放弃这棵，回 W1")
+                    self.approach_trunk = False
+                    self.trunk = None
+                    self.target = None
+                    self.sch.set_phase_interval(None)
+                    self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                    return list(NOOP)
+                return list(NOOP)
+            act, rep = self.sk.step(observation)
+            if rep is not None:
+                self._say(f"贴近树干这一步结束：{rep['结果']}（{rep['实际走格']} 格，"
+                          f"误差 {rep['终点误差']}）")
+                self.approach_trunk = False
+                self.trunk = None
+                self.target = None
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                return list(NOOP)
+            return act
+
+        # 4) W2 直奔进行中
+        # 【旧 W2（点到点 Approach）已停用】v2 第 10 条：W2 只保留 API 动作组那一套。
+        # Approach 不再被任何地方 start()，这里保留分支仅为兼容旧自检，实际不会进入。
+        if False and self.ap.busy():
+            act, rep = self.ap.step(observation)
+            if rep is not None:
+                self._say(f"W2 结束：{rep['结果']}（{rep['步数']} 步，误差 {rep['终点误差']}）")
+                if rep["结果"] == "到达":
+                    # [我] 2026-11-26：**只有快照说"很近"了，才启用本地扫视找 log**；
+                    # 否则继续沿方位靠近（每 3 格一拍快照），免得离树十几格就白扫。
+                    band = self.target_band or (0.0, 99.0)
+                    mid = (band[0] + band[1]) / 2.0
+                    if mid > self.NEAR_MID_MAX:
+                        # 还不够近 → 让 W2 继续靠近（不做本地"沿方位前推"那套约定，
+                        # [我] 2026-11-28 明确：没有这个约定，由模型看截图决定动作）
+                        self.sch.pending = "到达但还不够近（请模型重新确认远近并继续靠近）"
+                        self.aim_tree = False
+                        self.handoff = False
+                        return list(NOOP)
+                    self.near_push = 0
+                    self.aim_tree = True
+                    self.aim_tries = 0
+                    self.scan_rounds = 0
+                    self.scan_i = 0
+                    self.walk_left = 0
+                    self.scan_base = observation["orientation"]["yaw"]
+                    self._say(f"已到树附近（原木 {self._log_count(observation)}/{NEED_LOGS}）"
+                              f"→ 高精度寻找：走 3 格扫一轮，准心指到木头才砍")
+                    return list(NOOP)
+                # 被挡/超时 → 把这棵树放弃（危险格已在路上记过），回 W1 换方向
+                if self.target is not None:
+                    self._say(f"W2 走不通（{rep['结果']}）→ 放弃这棵树，回 W1")
+                self.target = None
+                if self.w1_sector is not None:
+                    self.ex.note_soft(self.w1_sector, "W2 走不通")
+                self.sch.set_phase_interval(None)   # 回 W1 → 恢复省调用间隔
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+            else:
+                return act
+
+        # 4) W2 靠近树：**交给 API 选动作**（[我] 2026-11-26：靠近树本来就是 API 的活儿）
+        if self.target is not None and self.target_yaw is not None:
+            self.sch.set_phase_interval(self.W2_SNAP)   # 靠近期间：每 3 格拍一次快照
+            # [我] 2026-11-26：靠近全部交给模型（截图 + 动作组），本地不再切扫视
+            return self._w2_api(observation)
+
+        # 4.5) 没锁定树 → 继续走 W1（W1 自己用快照 API 发现树，发现后才进 W2）
+
+        # 5) 否则 W1：选一个扇区，朝那个方向**分段走**到本圈半径（40 / 80 / 120 …）
+        #    注意：选定后要**锁定**这个扇区一路走完，不能每拍重选（否则累计永远清零）
+        sel = self.w1_lock if self.w1_lock is not None else self.ex.pick()
+        if sel is None:      # pick() 现在保证不会返回 None，这里只留防御
+            self._say("没有可走方向（异常）→ 清空锁定重来")
+            self.w1_lock = None
+            return list(NOOP)
+        self.w1_lock = sel
+        if self.w1_sector != sel["序号"]:
+            self.w1_sector, self.w1_accum, self.w1_fails = sel["序号"], 0.0, 0
+        radius = self.ex.RADII[self.ex.level]
+        left = radius - self.w1_accum
+        if left <= 2.0:
+            # 剩下不到 2 格：不再下发"走 1 格"的小段（走点组的到达容差 1.5 格会把 1 格目标
+            # 直接判成"到了"，于是 0.0 格成功 → 永远补不上最后一点 → 死循环）。
+            self.ex.note_cells(sel["序号"], max(0.0, left))
+            self.w1_accum = radius
+            left = 0.0
+        if left <= 0.0:
+            # 这个方向已经走到本圈半径 → 记进探索度，换下一个方向
+            self.ex.note_cells(sel["序号"], self.w1_accum)
+            self._say(f"扇区 {sel['序号']} 已走到 {self.w1_accum:.0f} 格（本圈 {radius:.0f} 格）"
+                      f" → 换方向｜{self.ex.summary()}")
+            if self.ex.expand_if_done():
+                self._say(f"所有扇区都探完 → 半径扩到 {self.ex.RADII[self.ex.level]:.0f} 格")
+            self.w1_sector, self.w1_accum, self.w1_fails, self.w1_lock = None, 0.0, 0, None
+            return list(NOOP)
+        ang = math.radians(sel["方位"])
+        # 本段只走 12 格（≈55 步，落在动作组 60 步上限内），到点再续下一段
+        seg = min(12.0, left)
+        tx = float(pos[0]) - math.sin(ang) * seg
+        tz = float(pos[2]) + math.cos(ang) * seg
+        if self.ex.expand_if_done():
+            self._say(f"所有扇区探完 → 半径扩到 {self.ex.RADII[self.ex.level]:.0f} 格")
+        # 水/悬崖一律只降权，不再用"扇形判禁行"（[我] 2026-11-26：水改格级）
+        if not self.sk.busy():
+            if self.w1_fails == 0 or self.w1_accum > 0:
+                self.ex.note_choice(sel)
+            started = self.sk.start("Walk_to_point", observation, x=tx, z=tz)
+            if not started:
+                # [我] 2026-11-26 实测 bug：启动失败（目标点在水缓冲里）时必须换方向，
+                # 否则会「启动→失败→NOOP」无限空转（world-0x4flua3 从步 480 空转到 6000）。
+                self._say(f"扇区 {sel['序号']} 起步失败（目标点在水里/被拒）→ 换方向")
+                self.ex.note_soft(sel["序号"], "起步失败")
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+                return list(NOOP)
+            self._say(f"W1：扇区 {sel['序号']}（{sel['方位']:.0f}°）第 "
+                      f"{int(self.w1_accum // 12) + 1} 段 → 再走 {seg:.0f} 格"
+                      f"（本圈已走 {self.w1_accum:.0f}/{radius:.0f}）")
+            return list(NOOP)
+        act, rep = self.sk.step(observation)
+        if rep is not None:
+            idx = sel["序号"]
+            walked = float(rep["实际走格"])
+            self.w1_accum += walked
+            self.ex.note_cells(idx, walked)
+            self._say(f"扇区 {idx} 第 {int(self.w1_accum // 12) + 1} 段结束：{rep['结果']}"
+                      f"（{walked:.1f} 格，本圈累计 {self.w1_accum:.0f}/{radius:.0f} 格）")
+            if rep["结果"] != "成功" and walked < 2.0:
+                # 这一小段几乎没走动：换方向，别在一个死角里反复撞
+                self.w1_fails += 1
+                self._say(f"扇区 {idx} 这一小段没走动（{rep['说明'] or rep['结果']}）"
+                          f"→ 换下一个方向（第 {self.w1_fails} 次）")
+                self.w1_sector, self.w1_accum, self.w1_lock = None, 0.0, None
+            return list(NOOP)
+        return act
+
+
 class Agent:
     # ---------- 框架接口 ----------
     def configure(self, config):
@@ -468,6 +3662,31 @@ class Agent:
         self.goal = goal
         self.phase = "S0"
         self.step = 0
+        self.route = RouteLog()     # T10：路线点 / 走过格 / 扇区覆盖（0 额外步数）
+        # T12：树阶段重写流水线（开关 TREE_V2 默认关；关掉时这里为 None，行为与旧版一致）
+        self.tree_v2 = TreeAttendant(self._ask_snapshot, set_phase=self._tree_set_phase) \
+            if TREE_V2 else None
+        # 【新的独立树阶段】tree_stage.TreeStage：A/B/C 三模块，零旧变量
+        self.tree_v3 = None
+        if TREE_V3:
+            try:
+                import os as _os
+                import sys as _sys2
+                _here = _os.path.dirname(_os.path.abspath(__file__))
+                if _here not in _sys2.path:
+                    _sys2.path.insert(0, _here)      # 保证自检/独立运行也能找到同目录模块
+                import tree_stage
+                self.tree_v3 = tree_stage.TreeStage(
+                    ask=self._ask_snapshot,
+                    log_count=lambda o: sum(int(i.get("quantity", 0))
+                                            for i in (o.get("inventory") or [])
+                                            if i.get("item_id") in ("log", "log2")),
+                    say=lambda m: print(f"[TREE3] {m}", flush=True))
+                print("[TREE3] 独立树阶段已就绪（A/B/C）", flush=True)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                print(f"[TREE3] 初始化失败：{exc}", flush=True)
         self.calls = 0
         self.asks = 0
         self.reasks = 0             # S1 途中重问次数
@@ -502,6 +3721,8 @@ class Agent:
         self.vert_hint = "level"    # 最近一次问模型：树在上/平/下
         self.digs = 0               # STAIR 已挖了几组台阶
         self.stair_attack = 0       # STAIR 当前这组挖了几步
+        self.below_cell = None      # 破坏一块木头后要检查的「下方那块」坐标
+        self.chop_last = None       # 上一次记过的被砍格（避免重复触发下方检查）
         self.beacon_cool = 0        # 树叶信标冷却（>0 时不触发 NAV）
         self.miss = 0               # 复核连续「没树」的次数
         self.tree_wp = None         # 由模型回答换算出的目标点 (x, z)，走到就环视
@@ -527,6 +3748,10 @@ class Agent:
         # [我] 2026-11-18：石镐按「累计获得过几把」算，不按「此刻手上几把」算。
         # 规划只承诺累计 2 把（含开局预设）；磨坏一把不等于需要再补一把。
         self.picks_peak = 0         # 石镐数量见过的最大值 = 累计获得数
+        # [我] 2026-11-25 定：到目标层之后靠挖矿道攒圆石，攒够「一次合完」才退出矿道补合成
+        self.tun_craft_exit = 0     # 已为补合成退出矿道几次（防「放不下台子→反复退出」卡死）
+        self.tun_craft_off = False  # 退出过太多次仍没补上 → 关掉插队，继续挖矿
+        self.tun_craft_cob = 0      # 上次退出时的圆石数（判断有没有真的补上）
         # ---- ⑦ 矿脉收尾（整局级，不能被「隧道重启」清掉）----
         self.vein_last_ore = None   # 最后打掉的那块矿（收尾时熔炉的目标格）
         self.vein_cap_failed = False  # 收尾放熔炉失败过一次就不再反复重试
@@ -655,6 +3880,20 @@ class Agent:
 
     # ---------- 主循环：环境每步调用一次 ----------
     def act(self, observation):
+        """对外入口：**保证不返回"什么都不做"**（[我] 2026-11-26）。
+
+        平台会把全 12 的空动作判成非法动作（本项目已出现 2680 个），
+        所以这里统一兜底：准心在木头上 → 砍；否则 → 前进一拍。
+        """
+        act = self._act_impl(observation)
+        if act == [0, 0, 0, 12, 12, 0, 0, 0]:
+            hit = observation.get("crosshair_hit") or {}
+            if hit.get("block_name") in WOODS and float(hit.get("block_distance") or 99) <= REACH:
+                return [0, 0, 0, 12, 12, 3, 0, 0, 0]
+            return [1, 0, 0, 12, 12, 0, 0, 0]
+        return act
+
+    def _act_impl(self, observation):
         self.step += 1
         # 累计获得口径：石镐数量取历史最大值（磨坏减少不影响它）
         try:
@@ -664,10 +3903,14 @@ class Agent:
             _sp = 0
         if _sp > self.picks_peak:
             self.picks_peak = _sp
+            self.tun_craft_exit = 0      # 真的补上了 → 补合成计数归零
         pos = observation["position"]
         self.pos_hist.append((pos[0], pos[2]))
         if len(self.pos_hist) > 8:
             self.pos_hist.pop(0)
+        # T10 · 路线日志（每步只读 position，不产生动作、不占环境步）
+        for _route_line in self.route.tick(observation, self.step):
+            print(_route_line, flush=True)
         if self.spawn is None:
             self.spawn = (pos[0], pos[2])
 
@@ -705,6 +3948,51 @@ class Agent:
             self.wood_cool_until = 0
             self.attack, self.reaim = 0, 0
             return list(self.turn(2))
+        # 【新的独立树阶段 TREE_V3】完全接管树阶段：A/B/C 三模块，不碰旧状态机
+        if self.tree_v3 is not None and not getattr(self.tree_v3, "finished", False):
+            try:
+                _a3 = self.tree_v3.step(observation)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                _a3 = None
+            if _a3 is not None:
+                return _a3
+            # 返回 None = 树阶段结束（原木够了）→ 落下到后面的合成流程
+            self.tree_v3.finished = True
+            print("[TREE3] 树阶段结束 → 交回后续合成流程", flush=True)
+
+        # T12 · 树阶段重写流水线（开关关 = None，这一整块跳过，行为与旧版完全一致）
+        if self.tree_v2 is not None and not self.tree_v2.finished:
+            # [我] 2026-11-25 定：砍倒就走，**不追掉落物**（掉落点可能在水里/崖下，硬追会溺水）。
+            # 旧逻辑砍完会进 PICK 去捡；这里一看到 PICK 就把控制权收回来，继续找下一棵。
+            if self.tree_v2.handoff and self.phase == "PICK":
+                self.tree_v2._resume(observation)
+                self.phase = "S0"
+            tree_act = self.tree_v2.step(observation)
+            if tree_act is not None:
+                # [我] 2026-11-26：NOOP 兜底 —— 新链路连续 3 拍不给动作就强制前进一拍，
+                # 绝不允许"站着不动"（本局最长空等 69 拍）
+                if tree_act == list(NOOP):
+                    self._tree_noop = getattr(self, "_tree_noop", 0) + 1
+                    if self._tree_noop >= 3:
+                        self._tree_noop = 0
+                        return [1, 0, 0, 12, 12, 0, 0, 0]
+                else:
+                    self._tree_noop = 0
+                return tree_act
+            if not self.tree_v2.finished and not self.tree_v2.handoff:
+                # 防御：新链路既没结束也没交接，却把控制权交出来了 —— 一定会空转，
+                # 日志留痕方便定位（[我] 2026-11-26：这种"静默交出"害了三局）
+                self.tree_v2.yields = getattr(self.tree_v2, "yields", 0) + 1
+                if self.tree_v2.yields <= 3 or self.tree_v2.yields % 200 == 0:
+                    print(f"[TREE] ⚠ 静默交出控制权 第 {self.tree_v2.yields} 次"
+                          f"（原木 {self._log_count(observation)}/{NEED_LOGS}、"
+                          f"aim={self.tree_v2.aim_tree} approach={self.tree_v2.approach_trunk} "
+                          f"confirm={self.tree_v2.confirm_stage} ap={self.tree_v2.ap.busy()} "
+                          f"sk={self.tree_v2.sk.busy()} phase={self.phase}）", flush=True)
+            # 走到树 3.5 格内 → 交回旧逻辑砍树；砍完（PICK）会立刻被收回
+
         # v3.3：迷你规划层。挖矿类阶段自己管自己的退出，其余阶段每步都由背包重新决定。
         if self.phase not in ("DIG", "PAIR", "TABLE", "IRON", "TUNNEL", "SMELT"):
             auto = self.auto_phase(observation)
@@ -838,6 +4126,37 @@ class Agent:
         print(f"[NAV] step={self.step} 方位 {self.last_beam:.0f}° → 转向靠近", flush=True)
         bins = self.beam_bins(observation)
         return self.turn(bins) if bins else self.walk_action(observation)
+
+    def _tree_chop(self, observation):
+        """交接后**直接调用砍树模块 s3**（不经过阶段机分派）。"""
+        try:
+            return self.s3(observation)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            return [1, 0, 0, 12, 12, 0, 0, 0]
+
+    def _tree_set_phase(self, name, trunk=None):
+        """新链路通知旧阶段机切阶段（交接砍树时切到 S3）。
+
+        **同时把「目标格」交给旧逻辑**：砍树模块的 `yaw_bins/pitch_bins` 读的是
+        `self.target`，新链路存在 `self.trunk`，不交过去它就崩
+        （[我] 2026-11-26：TypeError: 'NoneType' object is not subscriptable，102 次交接全废）。
+        """
+        self.phase = name
+        self.attack, self.reaim, self.walk = 0, 0, 0
+        if trunk is not None:
+            self.target = (int(trunk[0]), int(trunk[1]), int(trunk[2]))
+        print(f"[TREE] 阶段机切到 {name}（目标格 {self.target}）", flush=True)
+
+    def _ask_snapshot(self, prompt, image):
+        """T12：树阶段的快照调用（计入全局调用次数；失败就当没看见，沿用旧图）。"""
+        self.calls += 1
+        try:
+            return self.client.chat(prompt, images=[image] if image else ())
+        except Exception as exc:
+            print(f"[TREE] step={self.step} 快照调用失败 {type(exc).__name__}: {exc}", flush=True)
+            return ""
 
     def beam_bins(self, observation):
         """由「上一次模型回答的绝对方位」算出要转几格（正=右转）。
@@ -1220,6 +4539,40 @@ class Agent:
 
         hit = observation.get("crosshair_hit") or {}
 
+        # 【回平视】任何"低头检查"（下方那块 / 水位检查）做完都必须回 0°，不允许一直低头走路
+        # （[我] 2026-11-26：走路不能一直低头；挖树时上下高频扭动就是这里缺互斥）
+        if getattr(self, "_pitch_restore", False):
+            self._pitch_restore = False
+            if abs(float(observation["orientation"].get("pitch", 0.0))) > 2.0:
+                act0 = list(NOOP)
+                act0[3] = EnvPerception.pitch_action(observation, 0.0)
+                return act0
+        # 【下方一块检查】破坏一块木头后，先看它「下方那一块」是不是木头：
+        #   是 → 先挖掉它；不是 → 不管，直接去找上方那块。
+        if self.below_cell is not None:
+            yb, pb = EnvPerception.aim_at(observation, *self.below_cell)
+            need_turn = (yb != 0 or pb != 12)
+            # 【关键】如果已经"对准"了，就不再发"什么都不做"：
+            # 之前这里 return self.aim(0,12) → 等于 NOOP，卡死在树干前 40 拍
+            # （[我] 2026-11-26：WATCHDOG 报"连续 40 步动作与位置都没变"，阶段=S3）
+            if need_turn:
+                return self.aim(yb, pb)
+            if self.is_wood(observation) and hit.get("block_distance", 99) < REACH:
+                self.attack += 1
+                self.reaim = 0
+                self.below_cell = None            # 检查结束：正在砍
+                return [0, 0, 0, 12, 12, 3, 0, 0, 0]
+            print(f"[NAV] step={self.step} 下方那块不是木头 → 去找上方那块", flush=True)
+            self.below_cell = None
+            self._pitch_restore = True      # 检查完 → 下一拍先回平视，别再上下扭
+
+        # 刚砍掉一块（锁定格已不是木头）→ 记下它下方那格，下一拍先检查它
+        if self.target is not None and not self.is_wood(observation):
+            tx, ty, tz = self.target
+            if self.chop_last != self.target:
+                self.chop_last = self.target
+                self.below_cell = (tx, ty - 1, tz)
+
         if hit.get("block_name") in LEAVES and hit.get("block_distance", 99) < 3.0:
             self.phase, self.clear_step = "CLEAR", 0
             self.focus = FOCUS_LOCK
@@ -1230,11 +4583,20 @@ class Agent:
             self.target = (hit["traced_block_x"], hit["traced_block_y"], hit["traced_block_z"])
             self.attack += 1
             self.reaim = 0
-            return [0, 0, 0, self.pitch_bins(observation), 12, 3, 0, 0]
+            # 【关键】准心已经命中 log 之后，**不许再改朝向/俯仰**：
+            # MC 里目标一变破坏进度就清零，永远砍不碎（[我] 2026-11-26 指出）
+            return [0, 0, 0, 12, 12, 3, 0, 0, 0]
 
-        # 准心滑开（树叶/抖动）：别立刻放弃，用锁定坐标重新对准，最多 20 步
+        # 准心滑开（刚砍掉一块时必然发生）：**先重新瞄准"同一棵树上方的下一块"**，
+        # 而不是立刻 wander（[我] 2026-11-26：挖掉第一块没进入砍树模块就是这个分支没做好）
         if self.attack > 0 and self.reaim < 20:
             self.reaim += 1
+            if self.target is not None:
+                tx, ty, tz = self.target
+                yb2, pb2 = EnvPerception.aim_at(observation, tx, ty + 1, tz)
+                if yb2 != 0 or pb2 != 12:
+                    return self.aim(yb2, pb2)
+            # （原"已经对准→必须砍"改动已随之还原，旧 s3 保持封存原样）
             return self.aim(self.yaw_bins(observation), self.pitch_bins(observation))
 
         # 看得到木头但够不到（攻击中距离漂出 3.5 米）→ 先走近，不能原地空瞄
@@ -1250,6 +4612,8 @@ class Agent:
                 return list(NOOP)
             return list(FORWARD)
 
+        # （此处原有"不许一进来就放弃／对准后再砍"两处改动，已随旧代码封存而还原：
+        #   旧 s3 保持原样，新的树阶段走 tree_stage.py 的 C 模块，不再依赖本函数）
         if (hit.get("block_name") not in WOODS) or self.attack >= 90:
             self.phase, self.pick_wait = "PICK", 0
             self.pick_logs0 = self.log_count(observation)
@@ -1725,6 +5089,27 @@ class Agent:
                 return self.pair_strafe(observation, axis, gap)
         return None
 
+    # ---- 矿道内「3x3 补合成」判据（[我] 2026-11-25 定）----
+    # 到目标层以后圆石不再专门去挖，而是挖矿道时顺手攒；
+    # 只有攒够「把剩下的一次合完」才退出矿道去放台子，避免每 3 块就拆装一次工作台。
+    def tun_craft_due(self, observation):
+        if self.tun_craft_off:
+            return False
+        inv = self.inv_counts(observation)
+        cob = int(inv.get("cobblestone", 0) or 0)
+        picks = int(inv.get("stone_pickaxe", 0) or 0)
+        furnace = int(inv.get("furnace", 0) or 0)
+        if self.picks_peak >= STONE_PICKS_WANTED and furnace >= 1:
+            return False                      # 3x3 已经没得做了
+        # ① 安全阀：手上一把镐都没有 → 立刻退出补（哪怕只够合一把）
+        if picks < 1 and cob >= STONE_NEED:
+            return True
+        # ② 批量门槛：一次合完「还差的镐 + 熔炉」所需的圆石
+        rest = STONE_NEED * max(0, STONE_PICKS_WANTED - self.picks_peak)
+        if furnace < 1:
+            rest += FURNACE_NEED
+        return rest > 0 and cob >= rest
+
     def tunnel_v2(self, observation):
         hit = observation.get("crosshair_hit") or {}
         name, dist = hit.get("block_name"), hit.get("block_distance")
@@ -1796,6 +5181,29 @@ class Agent:
             if (abs(ox + 0.5 - px) <= 5.0 and abs(oy - py) <= 4.0
                     and abs(oz + 0.5 - pz) <= 5.0):
                 self._vein_enter_cap(observation, self.vein_last_ore)
+                return list(NOOP)
+
+        # ---- 0.5 · 3x3 补合成插队（[我] 2026-11-25 定）----
+        # 矿道挖出来的石头就是圆石来源；攒够「一次合完」就退出矿道去放台子合成，
+        # 合完规划层会把阶段送回 TUNNEL，这里从 LEVEL（平视 + 重扫一轮）接着走。
+        if self.tun_craft_due(observation):
+            self.tun_craft_exit += 1
+            if self.tun_craft_exit > 3:
+                self.tun_craft_off = True
+                print(f"[TUN2] step={self.step} 已为补合成退出 {self.tun_craft_exit - 1} 次"
+                      f"仍未补上（多半是矿道里放不下工作台）→ 关掉插队，继续挖矿", flush=True)
+            else:
+                self.tun_craft_cob = int(self.inv_counts(observation).get("cobblestone", 0) or 0)
+                print(f"[TUN2] step={self.step} 圆石 {self.tun_craft_cob} 已够一次批量补合成"
+                      f"（石镐累计 {self.picks_peak}/{STONE_PICKS_WANTED}）→ 退出矿道补合成"
+                      f"（第 {self.tun_craft_exit} 次）", flush=True)
+                self.tun_v2_stage = "LEVEL"
+                self.tun_first_block = False
+                self.tun_scan_i, self.tun_seen = 0, []
+                self.tun_block, self.tun_lower, self.tun_clear = None, None, None
+                self.tun_swap = False
+                self.tun_adv_stuck, self.tun_adv_pos = 0, None
+                self.phase = "CRAFT"
                 return list(NOOP)
 
         # ---- 0 · 回平视 ----
@@ -3251,7 +6659,10 @@ class Agent:
             and self.dig_retries < DIG_MAX_RETRIES)
         need = self.cobble_need(observation)
         cob = inv.get("cobblestone", 0)
-        if need > 0 and cob < need and can_dig:
+        # [我] 2026-11-25 定：这条只在「还没降到目标层」时成立。
+        # 到层以后缺圆石要靠挖矿道顺带攒，不许再为了凑圆石往更深处挖
+        # （原来到 y=52 之后仍被这条拖住继续深挖，且永远进不了补合成）。
+        if need > 0 and cob < need and can_dig and not self.iron_done:
             if self.dig_failed:
                 self.dig_failed = False        # 到达重试窗口 → 重新允许挖
                 self.dig_probe = 0             # 让 dig_pair 从 ALIGN 重新开局，不继承上次的残状态

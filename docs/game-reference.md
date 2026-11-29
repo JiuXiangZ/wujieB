@@ -540,3 +540,7 @@ docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap
 - 因此火把支线必须**在合铁镐之前**完成。
 
 > §13 修正一条：PAIR 的支撑关系是「**挖掉任意一列不会掉，两列都挖空才落一层**」；一旦中途离开交界（合成/放台/脱困/被推），人落进 1 格宽井、横向被夹住，对齐残差会恒停在 ±0.30（实测 `world-1by27ina` 223 次、`world-zanyfzmp` 643 次）。
+
+- `crosshair_hit.block_name = "none_in_range"` 表示**射线没打到任何方块**（此时 `traced_block_*` 为 `null`）。证据：`run/tree6000-out86/world-sgkqso7p/evidence/1/steps.jsonl` 第 60–63 行。
+- 动作数组**多一个元素会被整步丢弃**（9 个整数 → 记无效动作）。证据：同批局 invalid 2286（9 元素）→ 1（改 8 元素）。
+- 徒手对 `wood` 连按 `[5]=3` 60 拍**未观察到破坏**（准心确认在 wood 上）。证据：`run/tree6000-out86/world-sgkqso7p/evidence/1/steps.jsonl`；原因未明，仅记录现象。
