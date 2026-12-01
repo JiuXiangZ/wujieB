@@ -3897,18 +3897,15 @@ class Agent:
 
     # ---------- 主循环：环境每步调用一次 ----------
     def act(self, observation):
-        """对外入口：**保证不返回"什么都不做"**（[我] 2026-11-26）。
+        """对外入口：原样返回这一拍算出来的动作。
 
-        平台会把全 12 的空动作判成非法动作（本项目已出现 2680 个），
-        所以这里统一兜底：准心在木头上 → 砍；否则 → 前进一拍。
+        **[我] 2026-12-01：删掉"什么都不做就改成前进"的兜底。**
+        那段是[AI]自己加的（文档里没有[我]批准过），和各阶段的设计相反：
+        各阶段返回"什么都不做"都有明确原因（等待核前方格、等待背包变化、等待感知），
+        一改成前进会 ① 盲目撞墙（run112：一格台阶前 54 拍）；
+        ② 放工作台后推着人走开，重试时位置全漂（run115）。
         """
-        act = self._act_impl(observation)
-        if act == [0, 0, 0, 12, 12, 0, 0, 0]:
-            hit = observation.get("crosshair_hit") or {}
-            if hit.get("block_name") in WOODS and float(hit.get("block_distance") or 99) <= REACH:
-                return [0, 0, 0, 12, 12, 3, 0, 0, 0]
-            return [1, 0, 0, 12, 12, 0, 0, 0]
-        return act
+        return self._act_impl(observation)
 
     def _act_impl(self, observation):
         self.step += 1
@@ -4586,7 +4583,7 @@ class Agent:
                 self.attack += 1
                 self.reaim = 0
                 self.below_cell = None            # 检查结束：正在砍
-                return [0, 0, 0, 12, 12, 3, 0, 0, 0]
+                return [0, 0, 0, 12, 12, 3, 0, 0]
             print(f"[NAV] step={self.step} 下方那块不是木头 → 去找上方那块", flush=True)
             self.below_cell = None
             self._pitch_restore = True      # 检查完 → 下一拍先回平视，别再上下扭
@@ -4610,7 +4607,7 @@ class Agent:
             self.reaim = 0
             # 【关键】准心已经命中 log 之后，**不许再改朝向/俯仰**：
             # MC 里目标一变破坏进度就清零，永远砍不碎（[我] 2026-11-26 指出）
-            return [0, 0, 0, 12, 12, 3, 0, 0, 0]
+            return [0, 0, 0, 12, 12, 3, 0, 0]
 
         # 准心滑开（刚砍掉一块时必然发生）：**先重新瞄准"同一棵树上方的下一块"**，
         # 而不是立刻 wander（[我] 2026-11-26：挖掉第一块没进入砍树模块就是这个分支没做好）
@@ -6909,7 +6906,7 @@ class Agent:
             yb, pb = EnvPerception.aim_at(observation, *self.table_pos)
             if yb != 0 or pb != 12:
                 print(f"[CRAFT] step={self.step} 合 {name} 前先对准工作台 "
-                      f"{self.table_pos}（yaw{'%+d' % yb} 俯仰{'%+d' % pb - 12}）", flush=True)
+                      f"{self.table_pos}（yaw{'%+d' % yb} 俯仰{'%+d' % (pb - 12)}）", flush=True)
                 self.craft_wait = 0
                 return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
             # [我] 2026-11-18：**只在这种几何下才额外低头** ——
