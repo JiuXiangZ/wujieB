@@ -76,11 +76,40 @@ VETO_GIVE_UP = True         # 同一棵树被否决 VETO_MAX 次就放弃（[我
 STUCK_MIN_SHIFT = 0.30      # 一组"移动类"动作挪不到这么多格，就算走不动（实测正常约 1.9 格）
 STUCK_MAX = 3               # 连续几组走不动就放弃这棵树（[我] 2026-11-29 定）
 DET_CELLS = 2               # 绕行往外走几格（[我] 2026-12-01 定：走到第 2 格才回头，且每格先核）
+DET_EXTRA = 3               # 走满 DET_CELLS 后**再沿同方向走几格**才回头（[我] 2026-12-03 定：
+                            #   只绕 2 格就回原方向，等于换个距离又撞同一面墙；run158 顶着土墙 900 拍）
 FALL_TMP_TICKS = 3          # 判摔落后先只拦几拍（[我] 2026-12-01 定 甲：第一次不写永久地图）
+FALL_BLOCK_TICKS = 200      # 同一格**第 2 次**判摔落 → 封这么久（[我] 2026-12-03 定 A：有限封，不是永久）
+# ⑧ 卡住时沿原路往回退（[我] 2026-12-03 定）：只退 1 格 → 立刻又撞回去（run161 退 134 次没挪出 10 格）
+RETREAT_CELLS = 5           # 往回退几格（按走过的格子数算）
+RETREAT_AFTER = 3           # 同一片地方连续卡几次才回头（[我] 2026-12-03 定：第一次还是老办法）
+RETREAT_MAX_TICKS = 30      # 退路最多花几拍，超了就先放弃、交给换方向
+TRAIL_MAX = 24              # 记最近走过的多少格
 INSP_SHIFT_MAX = 2          # 危险检查在"窄缝"里最多往前挪几拍换站位（[我] 2026-12-02 定）
 INSP_TURN_MAX = 4           # 危险检查前最多花几拍转到轴向（[我] 2026-12-02 定）
 CENTER_TOL = 0.25           # 起跳前离本格中心多远以内算"站正了"（[我] 2026-12-02 定）
 BUSY_WAIT_MAX = 15          # 手上忙着调整时，最多推迟几拍再发起询问（[我] 2026-12-02 定）
+# ① 感知不再重问（[我] 2026-12-03 批准）：一次感知只问一遍。
+#   依据 run134：83 次感知里夹了 117 次重问，全是"人没挪动、画面没变"的同一张图。
+SNAP_MOVE_MIN = 1.0         # ② 人还在原地（挪不到这么多格）→ 换扇区也不拍照（[我] 2026-12-03 批准）
+SECTOR_MOVE_MIN = 1.0       # ③ 同一扇区里挪不到这么多格 → 先本地后退一格，不记扇区失败（[我] 2026-12-03 批准）
+SECTOR_STUCK_MAX = 3        # ③ 连续这么多次"原地"才放行换扇区
+# ④ 卡住后往哪边绕：交模型看画面裁决（[我] 2026-12-03 定）
+#   只让它"往亮的方向、往户外走"，不给准心读数、不给左右两格的事实 —— 避免往矿洞里拐。
+SIDE_PROMPT = (
+    "你现在被挡住了，往前走不过去。\n"
+    "看画面判断：**往亮的方向走、往户外走**（别往黑的地方、别往洞里钻）。\n"
+    "只回一个字：左 或 右。\n"
+    "（左 = 向你的左手边绕开；右 = 向你的右手边绕开）\n")
+# ⑤ 复核（[我] 2026-12-03 定）：同一格被否决到第几次就撤掉"永久封"、强制重新低头核一次。
+#   现在核对过的格子步号写 0 = 永久有效，一条误判就永远封着；run151 被一片"水/危险"
+#   把前方和左右同时封死，原地循环 106 次。
+VETO_RECHECK = 3
+# ⑦ 砍完一棵树后本地扭头扫一圈找近树（[我] 2026-12-03 定）
+SWEEP_READ = 8.3            # 扫一圈时，准心读数 ≤ 这个值（= 间距 8 米）才认这棵
+PERCEIVE_ASK_MAX = 2        # 感知最多问几遍（[我] 2026-12-03 定：一次重问保底）
+# ⑥ 锁树后感知报"无树"要连续几次才解锁（[我] 2026-12-03 定：一次不算数）
+TREE_MISS_MAX = 3
 PICK_MAX_TICKS = 30         # 砍完去捡掉落物，最多花几拍（照老 pick 的 40 收紧一点，[我] 2026-12-02 定）
 # ②「前方那一列」（[我] 2026-12-01 定）：斜 45° 时 floor(x−sin)/floor(z+cos) 会落到
 #   "对角相接"的格，不是**沿轴向那一列**。改成看前向向量哪个分量大、只挪那一个轴的 ±1 格。
@@ -399,6 +428,8 @@ class TreeStage:
         self.init_i = 0
         self.init_base = None
         self.init_readings = []
+        self.sweep_mode = False                 # ⑦ 正在"砍完扫一圈"
+        self.sweep_pending = False              # ⑦ 砍完一棵，下一拍开始扫
 
         # 快照调度
         self.odo = 0.0
@@ -417,6 +448,19 @@ class TreeStage:
         self.corner_esc = 0                     # 卡住后本地脱困的计数（[我] 2026-11-29 定：脱困交给本地）
         self.corner_note = None                 # 卡住要带给模型的提示（"这里前进会卡住、且危险"）
         self.last_snap_step = 0                 # 上一次拍照的步号（卡住拍照限频用）
+        self.last_snap_pos = None               # 上一次拍照时站的位置（②"原地不拍"用）
+        self.sector_pos = None                  # 进入当前扇区时站的位置（③"走不动不数扇区"用）
+        self.sector_stuck = 0                   # 当前扇区连续几次"没挪动就想记失败"
+        self.side_want = None                   # ④ 模型裁决的绕行边（"左"/"右"/None）
+        self.side_pending = False               # ④ 卡住后退完，下一拍去问模型
+        self.side_memo = {}                     # ④ 同一格只问一次：(x,z) → "左"/"右"
+        self.tree_miss_n = 0                    # ⑥ 锁着树时，感知连续几次没报出树
+        self.veto_n = {}                        # ⑤ 每格被否决了几次（到 VETO_RECHECK 就复核）
+        self.trail = []                         # ⑧ 最近走过的格子（卡住时按它往回退）
+        self.retreat_left = 0                   # ⑧ 退路模式还剩几拍
+        self.retreat_to = None                  # ⑧ 退到哪一格
+        self.stuck_at = None                    # ⑧ 上次卡住的位置（判"同一片地方反复卡"）
+        self.stuck_same = 0                     # ⑧ 同一片地方连续卡了几次
         # A 的绕行（[我] 2026-12-01 定，改轴向）：被核对过的格子挡住 → 转到最近的轴，
         #   往外走 DET_CELLS 格（每格先低头核），走满才回原方向
         self.a_det_ang = None                   # 绕行方向（轴向角；None = 没在绕）
@@ -424,6 +468,7 @@ class TreeStage:
         self.a_det_bad = set()                  # 这一轮已经核过不行的侧
         self.a_det_asked = False                # 是否已经触发过"核那一格"
         self.a_det_need = 0                     # 还要往外走几格
+        self.a_det_ext = False                  # 走满 DET_CELLS 后有没有延长过一次（[我] 2026-12-03）
         # B 的绕行（[我] 2026-12-01 定，改轴向）：同样"转到最近的轴 → 每格先核 → 走满 DET_CELLS 格"
         self.b_det_ang = None
         self.b_det_base = None
@@ -431,6 +476,7 @@ class TreeStage:
         self.b_det_bad = set()
         self.b_det_asked = False
         self.b_det_need = 0
+        self.b_det_ext = False                  # 同 A：走满 DET_CELLS 后有没有延长过一次
 
         # B
         self.group = None
@@ -463,6 +509,8 @@ class TreeStage:
         self.front_checked = None               # 上一次已经发起过核对的"前方那一格"（防重复核）
         self.insp_pitch = None                  # 检查前的俯仰（查完要复位到这里）
         self.insp_try = 0
+        self.insp_pitch_tried = set()           # [我] 2026-12-03：本次核对里已经试过的俯角档
+        self.insp_grass_hits = 0                # [我] 2026-12-03：脚下草/雪层挡射线，打掉几次了
         self.insp_air = 0                       # 对准后连续几拍确认"前方那一列是空"
 
         # C
@@ -619,6 +667,10 @@ class TreeStage:
         return list(NOOP)
 
     def step(self, observation):
+        # [我] 2026-12-03 定：退路模式（沿原路往回走）期间**不走水门** ——
+        #   原路是走过的格子，准心撞到水是正常的，拦住就退不回去了。
+        if self.retreat_left > 0:
+            return self._step_inner(observation)
         return self._water_gate(observation, self._step_inner(observation))
 
     def _step_inner(self, observation):
@@ -642,6 +694,18 @@ class TreeStage:
 
         pos = self._pos(observation)
         orient = self._orient(observation)
+
+        # 走过的格子记进"原路"（[我] 2026-12-03：卡住时靠它往回退）
+        _cell = (int(math.floor(float(pos[0]))), int(math.floor(float(pos[2]))))
+        if self.retreat_left <= 0 and (not self.trail or self.trail[-1] != _cell):
+            self.trail.append(_cell)
+            if len(self.trail) > TRAIL_MAX:
+                self.trail.pop(0)
+        # 离卡住的地方超过 2.5 格 → "同一片地方反复卡"的计数清零
+        if self.stuck_at is not None and math.hypot(
+                float(pos[0]) - self.stuck_at[0], float(pos[2]) - self.stuck_at[1]) > 2.5:
+            self.stuck_same = 0
+            self.stuck_at = None
 
         # 里程（供快照间隔）
         _moved = 0.0
@@ -721,7 +785,23 @@ class TreeStage:
         if act is not None:
             return act
 
+        # ⑤' 退路模式（[我] 2026-12-03 定）：卡住后**沿原路往回走**，退到能给重新选方向的点
+        act = self._retreat_step(observation)
+        if act is not None:
+            return act
+
         # ③ 建初图：8 向 × 2 俯仰（只记坐标+方向）
+        #    ⑦ 砍完一棵树后也重跑一遍这 16 拍 —— 用"准心打到木头"这个本地事实找近树，
+        #    不靠模型报（run157：砍完旁边就有两棵，模型那一次答"没报出树"）。
+        if (self.sweep_pending and not self.has_tree
+                and self.chop_cell is None and self.pick_col is None
+                and self.init_i >= 16 and not getattr(self, "_seeded_pending", False)):
+            self.sweep_pending = False
+            self.sweep_mode = True
+            self.init_i = 0
+            self.init_base = float(orient.get("yaw", 0.0))
+            self.init_readings = []
+            self.say("砍完一棵（或放弃这棵）→ 本地扭头扫一圈（8 向 × 2 俯仰）找近树")
         if self.init_base is None:
             self.init_base = float(orient.get("yaw", 0.0))
         if self.init_i < 16:
@@ -731,6 +811,12 @@ class TreeStage:
         if not getattr(self, "_seeded", False):
             self._seeded = True
             self._perceive(observation, first=True)
+            return list(NOOP)
+
+        # ④'' 卡住退完一格 → 问模型往左还是往右绕（[我] 2026-12-03 定：看画面、往亮处往户外）
+        if self.side_pending:
+            self.side_pending = False
+            self._ask_side(observation)
             return list(NOOP)
 
         # ③'' T4（[我] 2026-12-01 定）：**连着跳 T4_FAIL_TRIES 次都没上去** → 才分清是哪种情况
@@ -756,6 +842,17 @@ class TreeStage:
             _fired = self._trigger_snap(observation)
             if _fired:
                 if _fired.startswith("卡住"):
+                    # [我] 2026-12-03 定：**同一个地方卡住要够多次，才动用"原路返回"** ——
+                    #   第一次卡住还是老办法（后退 1 格），连续第 RETREAT_AFTER 次同一片地方还卡，
+                    #   才说明"当下真的脱不了困"，这时才回头。
+                    _p = (int(math.floor(float(pos[0]))), int(math.floor(float(pos[2]))))
+                    if (self.stuck_at is not None
+                            and abs(self.stuck_at[0] - _p[0]) <= 1
+                            and abs(self.stuck_at[1] - _p[1]) <= 1):
+                        self.stuck_same += 1
+                    else:
+                        self.stuck_same = 1
+                    self.stuck_at = _p
                     # [我] 2026-11-29 定：**脱困交给本地**，不再每次卡住都拍照（run102 里 146/250 次调用
                     # 都是这么烧掉的）。只有"已经本地脱困 3 次 + 距上次拍照 ≥100 步"才拍一次。
                     if self.corner_esc >= 2 and (self.step_no - self.last_snap_step) >= 100:
@@ -818,6 +915,7 @@ class TreeStage:
             if dist_v <= CHOP_READ:
                 self.lock_target = (cell[0], cell[2])
                 self.has_tree = True
+                self.tree_miss_n = 0
                 self.asks_this_tree = 0
                 self._start_chop(cell)
                 self.say(f"准心命中树干 {cell}（{dist_v:.1f}）→ 启动砍树模块")
@@ -827,6 +925,7 @@ class TreeStage:
             #   守 8 格精度红线：>8 格只入图、不锁。
             if dist_v <= FACT_RANGE and not self.has_tree:
                 self.has_tree = True
+                self.tree_miss_n = 0            # ⑥ 本地命中锁树 → 漏报计数清零
                 self.tree_yaw = float(orient.get("yaw", 0.0)) % 360.0
                 _ey = float(pos[1]) + EYE / 2.0
                 self.tree_updown = ("上" if float(cell[1]) + 0.5 > _ey + 0.5 else
@@ -906,11 +1005,46 @@ class TreeStage:
             act[3] = pb
             return act
         cell, name, dist = self._hit_cell(observation)
-        self.init_readings.append({"方向": want, "俯仰": pitch, "格": cell})
+        self.init_readings.append({"方向": want, "俯仰": pitch, "格": cell,
+                                   "名": name, "读": dist})
         self.init_i += 1
         if self.init_i >= 16:
-            self.say(f"建初图完成：{len(self.init_readings)} 条（坐标+方向）")
+            if self.sweep_mode:
+                self.sweep_mode = False
+                self._lock_from_sweep()
+            else:
+                self.say(f"建初图完成：{len(self.init_readings)} 条（坐标+方向）")
         return list(NOOP)
+
+    def _lock_from_sweep(self):
+        """扫一圈结束后：从 16 条读数里挑**最近的木头**直接锁树（[我] 2026-12-03 定）。
+
+        依据 run157 步 540 附近：砍完一棵树、旁边两根近树干，但那次感知模型答"没报出树"，
+        于是它从两棵树中间走进了雪原。准心扫到的木头是**本地事实**（读数 = 0.3 + 间距），
+        不依赖模型看没看见。
+        """
+        best = None
+        for r in self.init_readings:
+            if str(r.get("名") or "") not in WOODS:
+                continue
+            d = r.get("读")
+            if d is None or float(d) > SWEEP_READ:
+                continue
+            if best is None or float(d) < float(best["读"]):
+                best = r
+        if best is None:
+            self.say("扫一圈：8 向 × 2 俯仰都没看到 8 格内的木头 → 回 A 按模型报的方位找")
+            return
+        self.has_tree = True
+        self.tree_miss_n = 0
+        self.tree_yaw = float(best["方向"]) % 360.0
+        self.tree_updown = "中"
+        self.lock_band = "近"
+        self.lock_target = (int(best["格"][0]), int(best["格"][2])) if best.get("格") else None
+        self.approach_bad = 0
+        self.last_ask_pos = None
+        self.say(f"扫一圈找到木头：{best['格']} 读数 {float(best['读']):.2f} 米"
+                 f"（方向 {self.tree_yaw:.0f}°）→ 直接锁这棵")
 
     def _init_digest(self):
         rows = []
@@ -1032,11 +1166,10 @@ class TreeStage:
         c["tmp"] = 0                      # 升级成永久封 → 临时拦截撤掉
 
     def _fall_verdict(self, tgt):
-        """判摔落的收尾（[我] 2026-12-01 定 甲）：**第一次只拦几拍、不写永久地图**。
+        """判摔落的收尾（[我] 2026-12-03 定 A）：第 1 次只拦 3 拍，第 2 次起**封 200 步**，都不永久。
 
-        同一格第二次还是读不到 → 才永久封（记步号 0）。
-        依据：run135 判摔落 124 次、去重 124 格，其中 19 格玩家后来真的站上去了
-        （≥15% 误判），而误判会把这个格子永久封成墙、再触发绕行死循环。
+        依据：只拦 3 拍时同一格会被反复判、反复拦（run159 判了 116 次，树阶段一棵没砍成）；
+        永久封又太狠（run135 判的 124 格里 19 格玩家后来真站上去了）。折中成"有限封"。
         """
         key = (int(tgt[0]), int(tgt[2]))
         n = self.fall_n.get(key, 0) + 1
@@ -1044,12 +1177,12 @@ class TreeStage:
         c = self.map.cell(key[0], key[1])
         if n <= 1:
             c["tmp"] = self.step_no + FALL_TMP_TICKS
-            self.say(f"危险检查：判摔落 {tuple(tgt)} → 第 {n} 次先只拦 {FALL_TMP_TICKS} 拍，"
+            self.say(f"危险检查：判摔落 {tuple(tgt)}（第 {n} 次）→ 只临时拦 {FALL_TMP_TICKS} 拍，"
                      f"不写永久地图（到期再核一次）")
         else:
-            c["tmp"] = 0
-            self._mark_unwalkable(tgt, "")
-            self.say(f"危险检查：{tuple(tgt)} 第 {n} 次都读不到 → 永久封这一格")
+            c["tmp"] = self.step_no + FALL_BLOCK_TICKS
+            self.say(f"危险检查：判摔落 {tuple(tgt)}（第 {n} 次）→ 这一格封 {FALL_BLOCK_TICKS} 步"
+                     f"（到期自动解封，不写永久地图）")
 
     def _end_inspect(self):
         self.insp_on = False
@@ -1061,6 +1194,8 @@ class TreeStage:
         self.insp_shift = 0
         self.insp_try = 0
         self.insp_air = 0
+        self.insp_pitch_tried = set()      # [我] 2026-12-03：本次核对里已经试过的俯角档
+        self.insp_grass_hits = 0           # [我] 2026-12-03：脚下草/雪层挡射线，打掉几次了
         if self.insp_pitch is not None:
             # 第 7 条 ⑤：查完复位到**检查前**的视角（不是回平视）
             self._checking_pitch = self.insp_pitch
@@ -1093,6 +1228,8 @@ class TreeStage:
         self.insp_nudge = 0
         self.insp_shift = 0
         self.insp_turn = 0
+        self.insp_pitch_tried = set()      # [我] 2026-12-03：本次核对里已经试过的俯角档
+        self.insp_grass_hits = 0           # [我] 2026-12-03：脚下草/雪层挡射线，打掉几次了
         if why:
             self.say(why)
 
@@ -1173,6 +1310,39 @@ class TreeStage:
             pcell = (int(math.floor(pos[0])), int(math.floor(pos[1])), int(math.floor(pos[2])))
             pfloor = (pcell[0], pcell[1] - 1, pcell[2])
             if hit == pcell or hit == pfloor:
+                # [我] 2026-12-03 定：**打到水就是水** —— 不许再绕成"结论不明"。
+                #   人站在水边/浅水里，向下的射线必然先撞到自己这格的水面（run150 有 30 拍、
+                #   run153 一大片），这种时候结论已经很明确了：前方是水 → 不能走。
+                if "water" in str(name or "") or "lava" in str(name or ""):
+                    self._mark_unwalkable(tgt, name)
+                    self.say(f"危险检查：{hit} 读到 {name}（水就在脚下）→ 前方是水，不可以往前")
+                    self._end_inspect()
+                    return list(NOOP)
+                # [我] 2026-12-03 定：**脚下的草/雪层挡住射线，就随手打掉** ——
+                #   它就是挡着看不见前方那一格的东西，换档没用（run153：45→60→75 三档全撞在自己那株草上）。
+                if self._is_thin_plant(name) and self.insp_grass_hits < 3:
+                    self.insp_grass_hits += 1
+                    self.say(f"危险检查：脚下的 {name} {hit} 挡住射线 → 先打掉它"
+                             f"（第 {self.insp_grass_hits} 次）")
+                    act = list(NOOP)
+                    act[5] = 3                       # 3 号位=攻击/挖，打掉它
+                    return act
+                # [我] 2026-12-03 批准：**命中自己那一列 = 换档条件之一** ——
+                #   以前只有"什么都没打到"才换档（`_pick_inspect_pitch` 在后面那条分支），
+                #   命中自己那列就直接进"往前挪 → 挪不动 → 结论不明"，一次档都没换过。
+                #   依据 run150：命中自己那一列 35 拍（30 拍水面、4 拍雪层/草）全是这么废掉的。
+                #   做法：把当前这档记成"试过"，换一档**没试过、离当前角最近**的再看，最多换 4 档。
+                _cur = int(round(float(orient.get("pitch", 0.0))))
+                self.insp_pitch_tried.add(_cur)
+                _cands = [th for th in (75, 60, 45) if th not in self.insp_pitch_tried]
+                if _cands:
+                    _th = min(_cands, key=lambda th: abs(th - _cur))
+                    self.insp_pitch_tried.add(_th)
+                    self.say(f"危险检查：命中自己那一列 {hit}（{name}）→ 这个角度看错了，"
+                             f"换一档再看（{_cur}° → {_th}°）")
+                    act = list(NOOP)
+                    act[3] = 12 + int(round((_th - _cur) / int(TURN_BIN)))
+                    return act
                 yaw_r = math.radians(float(orient.get("yaw", 0.0)))
                 dx, dz = -math.sin(yaw_r), math.cos(yaw_r)
                 gaps = []
@@ -1425,16 +1595,112 @@ class TreeStage:
         """
         return self._maybe_jump(observation, list(FORWARD))
 
+    def _retreat_start(self):
+        """⑧ 进入退路模式：沿"走过的格子"往回退 RETREAT_CELLS 格（[我] 2026-12-03 定）。
+
+        依据 run161：卡在湖岸死角，每次只退 1 格 → 立刻回原方向又撞上，退 134 次没挪出 10 格。
+        原路是走过的格子（安全的），退到那里再重新选方向，比"原地打转"靠谱。
+        """
+        if self.retreat_left > 0:
+            return
+        if len(self.trail) < 2:
+            return
+        k = max(0, len(self.trail) - 1 - RETREAT_CELLS)
+        self.retreat_to = self.trail[k]
+        self.retreat_left = RETREAT_MAX_TICKS
+        self.a_det_ang = None
+        self.a_det_bad = set()
+        # [我] 2026-12-03 定：扇区是**客观方向**，不清它 —— 走不通就给它记 1 次失败，
+        #   由 pick 自己决定下次换不换（"12 个扇区全是湖"是不可能的事，原路返回才是出路）。
+        if self.sector is not None:
+            self.sectors[self.sector]["fail"] += 1
+        self.say(f"卡住 → 沿原路往回退到 {self.retreat_to}（最多 {RETREAT_MAX_TICKS} 拍），再重新看方向")
+
+    def _retreat_step(self, observation):
+        """退路模式：朝"原路上那一格"转过去、走过去。返回 None = 退完了（交回正常流程）。"""
+        if self.retreat_left <= 0 or self.retreat_to is None:
+            return None
+        pos = self._pos(observation)
+        yaw = float(self._orient(observation).get("yaw", 0.0))
+        # [我] 2026-12-03 定：**退路上看到树就捡** —— 来的时候只朝前找，路边的树全漏了。
+        _cell0, _name0, _dist0 = self._hit_cell(observation)
+        if (str(_name0 or "") in WOODS and _dist0 is not None
+                and float(_dist0) <= SWEEP_READ):
+            self.retreat_left = 0
+            self.retreat_to = None
+            self.has_tree = True
+            self.tree_miss_n = 0
+            self.tree_yaw = yaw
+            self.lock_band = "近"
+            self.lock_target = (int(_cell0[0]), int(_cell0[2])) if _cell0 else None
+            self.approach_bad = 0
+            self.last_ask_pos = None
+            self.say(f"退路上准心打到木头 {_cell0}（{float(_dist0):.2f} 米）→ 取消退路，锁这棵")
+            return None
+        tx = float(self.retreat_to[0]) + 0.5
+        tz = float(self.retreat_to[1]) + 0.5
+        dx, dz = tx - float(pos[0]), tz - float(pos[2])
+        d = math.hypot(dx, dz)
+        self.retreat_left -= 1
+        if d < 0.7 or self.retreat_left <= 0:
+            self.retreat_left = 0
+            self.retreat_to = None
+            self.group = None
+            self.say("退路走完 → 重新选方向")
+            return None
+        act = list(NOOP)
+        want = math.degrees(math.atan2(-dx, dz)) % 360.0
+        yb = _yaw_bins(yaw, want)
+        if abs(yb) > 0:
+            act[4] = 12 + max(-3, min(3, yb))
+        else:
+            act[0] = 1
+        return act
+
     def _corner_escape(self):
         """卡住时的**本地脱困**（[我] 2026-11-29 定：只后退，不转向；并把"这里前进会卡住"告诉模型）。
 
         退一格 + 记一条提示，下一次决策时把「那个方向前进会卡住、而且危险」说给模型听。
         """
         self.corner_esc += 1
+        self.side_pending = True                # ④ 退完这一格，下一拍问模型往哪边绕
+        # ⑧ 只有在**同一片地方连续卡 RETREAT_AFTER 次**（真的脱不了困）时才原路返回
+        if self.stuck_same >= RETREAT_AFTER:
+            self._retreat_start()
         self.corner_note = ("**⚠ 刚才往那边走卡住了**：连续 9 拍一点没动，而且那个方向有危险。"
                             "**别再直接往那个方向前进**：要么用 4~9 转向换个方向，要么继续后退绕开。")
         self.say(f"卡住 → 本地后退一格（第 {self.corner_esc} 次）")
         return [2, 0, 0, 12, 12, 0, 0, 0]      # 0 号位=2 后退
+
+    def _ask_side(self, observation):
+        """④ 退完一格，问模型"往哪边绕"（[我] 2026-12-03 定）。
+
+        只给画面 + 一句「往亮的方向、往户外走」，**不给准心读数、不给左右两格的事实** ——
+        让它靠"亮不亮、是不是户外"来选，避免往矿洞里拐。
+        同一格只问一次（`side_memo`），再卡就用上次的答案；答不出就留在 None，由本地左先右后兜底。
+        """
+        pos = self._pos(observation)
+        cell = (int(math.floor(float(pos[0]))), int(math.floor(float(pos[2]))))
+        if cell in self.side_memo:
+            side = self.side_memo[cell]
+            if side:
+                self.side_want = side
+                self.say(f"这一格上次问过了 → 还是往{side}绕")
+            else:
+                self.say("这一格上次模型就没给出左右 → 直接按左先右后兜底，不再问")
+            return
+        raw = str(self._call(SIDE_PROMPT, observation.get("image_jpeg_base64")) or "")
+        side = None
+        for ch in raw:
+            if ch in ("左", "右"):
+                side = ch
+                break
+        self.side_memo[cell] = side               # 答不出也记下来：同一格不再重复问
+        if side is None:
+            self.say(f"模型没给出左/右（回的是 {(raw or '').strip()[:20]!r}）→ 本地按左先右后兜底")
+            return
+        self.side_want = side
+        self.say(f"模型裁决：往{side}绕（往亮处 / 往户外）")
 
     # ── T4：跳了也没用 → 分清是"前方墙"还是"头顶被压"（[我] 2026-12-01 定）──
     def _t4_finish(self):
@@ -1540,7 +1806,10 @@ class TreeStage:
         只挑"地图上没被核对过不行"的侧；**每一格能不能走，都由下一拍的低头核对决定**。
         返回绕行方向角（轴向）；None = 两侧都已经不行。
         """
-        for side, ang2 in _axial_detour(base_ang):
+        _sides = _axial_detour(base_ang)
+        if self.side_want:                      # ④ 模型裁决的边优先（[我] 2026-12-03 定）
+            _sides = sorted(_sides, key=lambda x: 0 if x[0] == self.side_want else 1)
+        for side, ang2 in _sides:
             if side in self.a_det_bad:
                 continue
             fx, fz = front_cell(pos, ang2)      # ② 沿轴向那一格
@@ -1550,8 +1819,67 @@ class TreeStage:
             self.a_det_side = side
             self.a_det_need = DET_CELLS
             self.say(f"被挡 → 往{side}转成轴向 {ang2:.0f}° 绕（往外走 {DET_CELLS} 格，每格先核）")
+            self.side_want = None               # 用完就清
             return ang2
+        self.side_want = None
         return None
+
+    def _moved_since_last_snap(self, pos):
+        """上一次拍照之后挪了几格（还没拍过 → 当作挪得很远）。"""
+        if self.last_snap_pos is None:
+            return 1e9
+        return math.hypot(float(pos[0]) - self.last_snap_pos[0],
+                          float(pos[2]) - self.last_snap_pos[1])
+
+    def _moved_in_sector(self, pos):
+        """进入当前扇区之后挪了几格（没记过 → 当作挪得很远）。"""
+        if self.sector_pos is None:
+            return 1e9
+        return math.hypot(float(pos[0]) - self.sector_pos[0],
+                          float(pos[2]) - self.sector_pos[1])
+
+    def _sector_fail(self, pos, msg):
+        """给当前扇区记 1 次失败、换下一个 —— 但**人没挪动时不许这么算账**。
+
+        [我] 2026-12-03 批准（③）：run134 里人一直卡在 (-266,-118) 没动，扇区却一路数到 57 个，
+        每换一个扇区还要拍照。现在：同一扇区里挪不到 SECTOR_MOVE_MIN 格 → 先走**已批准的本地后退一格**，
+        连续 SECTOR_STUCK_MAX 次才放行换扇区（保证永远不会真的卡死）。
+        """
+        if self.sector_stuck < SECTOR_STUCK_MAX and self._moved_in_sector(pos) < SECTOR_MOVE_MIN:
+            self.sector_stuck += 1
+            self.a_det_bad = set()
+            self.a_det_ang = None
+            self.a_det_asked = False
+            self.say(f"人在原地（扇区内挪不到 {SECTOR_MOVE_MIN:.0f} 格）→ 先不记扇区失败、不换扇区"
+                     f"（第 {self.sector_stuck}/{SECTOR_STUCK_MAX} 次），本地后退一格")
+            return self._corner_escape()
+        if self.sector is not None:
+            self.sectors[self.sector]["fail"] += 1
+        self.sector = None
+        self.a_det_bad = set()
+        self.say(msg)
+        return list(NOOP)
+
+    def _veto_bump(self, fx, fz, pos):
+        """⑤ 复核（[我] 2026-12-03 定）：同一格被否决到 VETO_RECHECK 次 → 撤掉"永久封"，重新核一次。
+
+        依据 run151：前方和左右三格同时被标"核对过是水/危险"，人原地否决 106 次才烧光步数；
+        这些标记是低头核对过的（步号 0 = 永久有效），但**核对本身会错**（run135 里有 19 格被判
+        摔落、玩家后来真站上去了）。所以否决够次数就让位一次，宁可再核一遍。
+        返回 True = 这一拍该去复核（调用方负责发起核对）。
+        """
+        key = (int(fx), int(fz))
+        self.veto_n[key] = self.veto_n.get(key, 0) + 1
+        if self.veto_n[key] < VETO_RECHECK or self.insp_on:
+            return False
+        self.veto_n[key] = 0
+        c = self.map.cell(key[0], key[1])
+        c["step"] = self.step_no          # 不再"永久有效"
+        c["mark"].discard("验")
+        c["tmp"] = 0
+        self.say(f"({key[0]},{key[1]}) 这一格已经被否决 {VETO_RECHECK} 次 → "
+                 f"撤销永久封，重新低头核一次")
+        return True
 
     def _w1_step(self, observation):
         pos = self._pos(observation)
@@ -1585,12 +1913,17 @@ class TreeStage:
                 self.say(f"12 个方向都被否决过 → 失败次数减半，先试方向 {best}（{best * 30}°）")
             self.sector = best
             self.accum = 0.0
+            self.sector_pos = (float(pos[0]), float(pos[2]))   # ③ 记下进扇区时的位置
+            self.sector_stuck = 0
             self.a_det_ang = None               # 换扇区 → 绕行作废
             self.a_det_bad = set()
             self.a_det_asked = False
             if best != self.last_snap_sector:     # [我] 2026-11-29：只有真的换了新扇区才拍
-                self.tr_force = "到扇区边界"      # #9 ④：换扇区就当边界，立刻拍一拍
                 self.last_snap_sector = best
+                # [我] 2026-12-03 批准（②）：人还在原地就别拍 —— 画面没变，拍了也是白问。
+                #   run134 就是 57 个扇区各拍一张、每张问 3 遍把预算烧光的。
+                if self._moved_since_last_snap(pos) >= SNAP_MOVE_MIN:
+                    self.tr_force = "到扇区边界"  # #9 ④：换扇区就当边界，立刻拍一拍
             self.say(f"开始扇区 {best}（{best * 30}°）")
 
         ang = self.sector * 30.0
@@ -1628,21 +1961,27 @@ class TreeStage:
                 self.a_det_ang = self._a_detour_start(pos, self.sector * 30.0)
                 self.a_det_asked = False
                 if self.a_det_ang is None:
-                    self.sectors[self.sector]["fail"] += 1
-                    self.sector = None
-                    self.a_det_bad = set()
-                    self.say("两侧都核过不能走 → 给这个扇区记 1 次失败，换下一个")
+                    return self._sector_fail(
+                        pos, "两侧都核过不能走 → 给这个扇区记 1 次失败，换下一个")
                 return list(NOOP)
             if "实" in c["mark"] or c["visit"]:
                 self.a_det_need = max(0, self.a_det_need - 1)
                 self.say(f"绕行那一格 ({fx},{fz}) 核过是实心 → 走 1 格（还差 {self.a_det_need} 格）")
                 self.a_veto_run = 0
                 self.accum += 1.0 / 8.5
-                if self.a_det_need <= 0:                 # 两格出完才回原方向
-                    self.a_det_ang = None
-                    self.a_det_bad = set()
-                    self.a_det_asked = False
-                    self.say(f"往外走了 {DET_CELLS} 格 → 转回原方向")
+                if self.a_det_need <= 0:
+                    # [我] 2026-12-03 定：**走满 DET_CELLS 不马上回头**，再沿同方向走 DET_EXTRA 格。
+                    #   只绕 2 格就回原方向，等于"挪两格又撞同一面墙"（run158 画面：顶着土墙 900 拍）。
+                    if not self.a_det_ext:
+                        self.a_det_ext = True
+                        self.a_det_need = DET_EXTRA
+                        self.say(f"往外走了 {DET_CELLS} 格 → 还没出去，沿这个方向再走 {DET_EXTRA} 格")
+                    else:
+                        self.a_det_ang = None
+                        self.a_det_bad = set()
+                        self.a_det_asked = False
+                        self.a_det_ext = False
+                        self.say(f"一共往外走了 {DET_CELLS + DET_EXTRA} 格 → 转回原方向")
                 act = self._walk_forward(observation)
                 act[4] = 12 + yb
                 return act
@@ -1652,10 +1991,8 @@ class TreeStage:
                 self.a_det_ang = self._a_detour_start(pos, self.sector * 30.0)
                 self.a_det_asked = False
                 if self.a_det_ang is None:
-                    self.sectors[self.sector]["fail"] += 1
-                    self.sector = None
-                    self.a_det_bad = set()
-                    self.say("两侧都核不出/不能走 → 给这个扇区记 1 次失败，换下一个")
+                    return self._sector_fail(
+                        pos, "两侧都核不出/不能走 → 给这个扇区记 1 次失败，换下一个")
                 return list(NOOP)
             # 还没核过 → 触发危险检查（下一拍 step() 的 ④' 会跑）
             self.a_det_asked = True
@@ -1678,6 +2015,9 @@ class TreeStage:
         # [我] 2026-11-29（乙）：**否掉的只是这一格** —— 不换扇区、不拍照；
         #   连续否决 3 次才给当前扇区记 1 次失败；然后转到最近的轴往外绕（下一拍先核那一格）。
         if self.map.blocked(nx, nz, self.step_no, pos):
+            if self._veto_bump(nx, nz, pos):      # ⑤ 复核：否决够次数就重新核一次
+                self._start_inspect(f"复核被否决过的 ({int(math.floor(nx))},{int(math.floor(nz))})")
+                return list(NOOP)
             self.a_veto_run += 1
             self.say(f"下一格 ({int(math.floor(nx))},{int(math.floor(nz))}) 核对过是水/危险"
                      f" → 这拍不迈（连续第 {self.a_veto_run} 次）")
@@ -1689,16 +2029,14 @@ class TreeStage:
             self.a_det_ang = self._a_detour_start(pos, ang)
             self.a_det_asked = False
             if self.a_det_ang is None:
-                self.sectors[self.sector]["fail"] += 1
-                self.sector = None
-                self.say("两侧都已经核过不能走 → 给这个扇区记 1 次失败，换下一个")
+                return self._sector_fail(
+                    pos, "两侧都已经核过不能走 → 给这个扇区记 1 次失败，换下一个")
             return list(NOOP)
 
         self.a_veto_run = 0
-        _f = self._front_unknown(pos, yaw)     # [我] 2026-11-30：要迈之前先核
-        if _f is not None:
-            self._start_inspect(f"A：要迈 ({_f[0]},{_f[1]}) 还没核过 → 先核一次")
-            return list(NOOP)
+        # [我] 2026-12-03 定：**正常前进不再"先核一眼"** —— 只在①感知报了水/危险/悬崖、
+        #   ②被否决/绕行/卡住 时才低头核对。以前每迈一格都核一次，雪原上一格一停
+        #   （run157 一段就核了 121 次，光转头低头就 400 拍）。
         if self.walk_left <= 0:
             self.walk_left = int(min(self.SEG, left) * 8.5)
         self.walk_left -= 1
@@ -1711,6 +2049,7 @@ class TreeStage:
     def _perceive(self, observation, first=False):
         self.last_snap_step = self.step_no      # 记下最近一次拍照的步号（卡住拍照限频用）
         pos = self._pos(observation)
+        self.last_snap_pos = (float(pos[0]), float(pos[2]))   # 记下拍照时站的位置（②"原地不拍"用）
         orient = self._orient(observation)
         yaw = float(orient.get("yaw", 0.0))
         # 甲（[我] 2026-12-02 定）：每问一次就结算一次"朝树方位的净前进量"
@@ -1750,16 +2089,17 @@ class TreeStage:
             "注意：位置只写那五个词之一，不要写数字；没看到树干就不要给位置。\n")
         raw = self._call(prompt, observation.get("image_jpeg_base64"))
         data = self._parse_json(raw)
-        # 丙-1（[我] 2026-12-01 定）：**没报出树就重问** —— 每次感知最多共问 3 次；
-        #   哪一次报了"有树"就立刻用那一次的整套字段（树方位/远近/地形/水/危险在同一份里）。
-        _asked = 1
-        while (_asked < 3 and self._ok_call()
-               and not (data and str(data.get("树") or "") == "有")):
-            _asked += 1
-            self.say(f"感知没报出树 → 重问（第 {_asked} 次）")
+        # [我] 2026-12-03 定：**一次重问保底** —— 第一次没报出树就再问一遍（最多共 2 次）。
+        #   以前是"最多问 3 遍"（run134 里光重问就烧了 117 次调用）；后来改成"一次都不重问"，
+        #   结果 run157 模型偶发漏看一次，整个方向就当没树。折中成 1 次重问。
+        if (data is not None and str(data.get("树") or "") != "有"
+                and self._ok_call() and PERCEIVE_ASK_MAX > 1):
+            self.say("感知没报出树 → 重问一次（保底）")
             _d2 = self._parse_json(self._call(prompt, observation.get("image_jpeg_base64")))
-            if _d2:
+            if _d2 is not None and str(_d2.get("树") or "") == "有":
                 data = _d2
+        if data is not None and str(data.get("树") or "") != "有":
+            self.say("感知：两次都没报出树")
         if not data:
             self.say("感知无有效返回")
             return
@@ -1832,6 +2172,7 @@ class TreeStage:
 
         # 树：模型报有 → 锁这棵树（方位用「树干位置」五档算，远近档用模型自己报的）
         if str(data.get("树")) == "有":
+            self.tree_miss_n = 0                # ⑥ 报出树了 → "连续没报"的计数清零
             yaw_tree = (yaw + self._dir01(data.get("树干位置")) * 35.0) % 360.0
             self.map.add_face("树", "树", yaw_tree, span, band, self.step_no)
             # 第 4 条 A4：还没锁树 → 从候选里选「最近且本地能到」的一棵
@@ -1840,6 +2181,7 @@ class TreeStage:
                 pick = self._pick_tree(pos)
                 if pick is not None:
                     self.has_tree = True
+                    self.tree_miss_n = 0        # ⑥ 新锁一棵 → 漏报计数从零算
                     self.approach_bad = 0       # 新锁一棵树 → 净前进量判据从零算
                     self.last_ask_pos = (float(pos[0]), float(pos[2]))
                     self.b_det_ang = None       # 换了一棵树 → 绕行作废
@@ -1861,13 +2203,24 @@ class TreeStage:
                 self.say(f"近档已锁定（这次报 {rep_band}）→ 继续站定瞄准，不再回靠近流程")
             self.lock_band = "近" if self.near_locked else rep_band
         elif str(data.get("树")) in ("无",):
-            self.has_tree = False
-            self.b_det_ang = None               # 树没了 → 绕行作废
-            self.near_locked = False
-            self.tree_yaw = None
-            self.lock_target = None
-            self.lock_band = None
-            self.pitch_target = 0.0        # 树没了 → 回平视（第 8 条 6）
+            # [我] 2026-12-03 定：**一次不报树不算数** —— 连续 TREE_MISS_MAX 次都报"无"才解锁。
+            #   依据 run155：9 次选树里 12 次感知报"无"，每次都被立刻解锁、回 A 重选，
+            #   把已经花掉的靠近努力全扔掉，最后 300 次调用打满只砍成 1 棵。
+            self.tree_miss_n += 1
+            if self.has_tree and self.tree_miss_n < TREE_MISS_MAX:
+                self.say(f"感知这次没报出树（第 {self.tree_miss_n}/{TREE_MISS_MAX} 次）"
+                         f"→ 树还锁着，继续靠近")
+            else:
+                if self.has_tree:
+                    self.say(f"连续 {self.tree_miss_n} 次没报出树 → 放弃这棵树，回 A")
+                self.tree_miss_n = 0
+                self.has_tree = False
+                self.b_det_ang = None           # 树没了 → 绕行作废
+                self.near_locked = False
+                self.tree_yaw = None
+                self.lock_target = None
+                self.lock_band = None
+                self.pitch_target = 0.0        # 树没了 → 回平视（第 8 条 6）
 
         # 全空 streak（供自适应间隔）
         empty = all(str(data.get(k)) in ("未知", "无", "None", "") for k in ("地形", "水", "危险", "树"))
@@ -1906,7 +2259,10 @@ class TreeStage:
 
         返回 True = 已经开始绕（下一拍由 `_w2_step` 的绕行块接手：转正 → 核那一格 → 走 1 格）。
         """
-        for side, ang2 in _axial_detour(base_yaw):
+        _sides = _axial_detour(base_yaw)
+        if self.side_want:                      # ④ 模型裁决的边优先（[我] 2026-12-03 定）
+            _sides = sorted(_sides, key=lambda x: 0 if x[0] == self.side_want else 1)
+        for side, ang2 in _sides:
             key = -1 if side == "左" else 1
             if key in self.b_det_bad:
                 continue
@@ -1919,7 +2275,9 @@ class TreeStage:
             self.b_det_asked = False
             self.b_det_need = DET_CELLS
             self.say(f"被否 → 往{side}转成轴向 {ang2:.0f}° 绕（往外走 {DET_CELLS} 格，每格先核）")
+            self.side_want = None               # 用完就清
             return True
+        self.side_want = None
         return False
 
     def _w2_step(self, observation):
@@ -1959,10 +2317,17 @@ class TreeStage:
             if "实" in c["mark"] or c["visit"]:
                 self.b_det_need = max(0, self.b_det_need - 1)
                 self.say(f"绕行那一格 ({fx},{fz}) 核过是实心 → 走 1 格（还差 {self.b_det_need} 格）")
-                if self.b_det_need <= 0:                 # 两格出完才回树方位
-                    self.b_det_ang = None
-                    self.b_det_bad = set()
-                    self.say(f"往外走了 {DET_CELLS} 格 → 回树方位")
+                if self.b_det_need <= 0:
+                    # [我] 2026-12-03 定：同 A —— 走满 DET_CELLS 再沿同方向走 DET_EXTRA 格才回树方位
+                    if not self.b_det_ext:
+                        self.b_det_ext = True
+                        self.b_det_need = DET_EXTRA
+                        self.say(f"往外走了 {DET_CELLS} 格 → 还没出去，沿这个方向再走 {DET_EXTRA} 格")
+                    else:
+                        self.b_det_ang = None
+                        self.b_det_bad = set()
+                        self.b_det_ext = False
+                        self.say(f"一共往外走了 {DET_CELLS + DET_EXTRA} 格 → 回树方位")
                 act = self._walk_forward(observation)
                 act[4] = 12
                 return act
@@ -2060,13 +2425,8 @@ class TreeStage:
         if self._is_near():
             return self._aim_on_trunk(observation)
 
-        # [我] 2026-11-30：**要迈之前先核** —— 前方这一格没核过、也没走过 → 先核一次
-        #   （换方向 / 走进新格都算"新的前方"；核过是实心就算危险解除，同一格不再核）
-        _f = self._front_unknown(pos, float(orient.get("yaw", 0.0)))
-        if _f is not None:
-            self._start_inspect(f"要迈 ({_f[0]},{_f[1]}) 这格还没核过 → 先核一次")
-            return list(NOOP)
-
+        # [我] 2026-12-03 定：**正常前进不再"先核一眼"**（同 A 阶段）——
+        #   只在①感知报了水/危险/悬崖、②被否决/绕行/卡住 时才核。
         idx = self._decide(observation)
         self.asks_this_tree += 1
         self._start_group(idx, observation)
@@ -2264,6 +2624,15 @@ class TreeStage:
             nx, nz = float(nx) + 0.5, float(nz) + 0.5
             if self.map.blocked(nx, nz, self.step_no, pos):
                 self.veto_count += 1
+                if self._veto_bump(nx, nz, pos):   # ⑤ 复核：否决够次数就重新核一次
+                    # **原地低头重核，不后退**（[我] 2026-12-03 指正）：
+                    #   后退一格会让"前方那一列"变成自己刚站过的空格，核它没意义、
+                    #   核完还会再走回去。复核就站在原地核那一格。
+                    self._start_inspect(
+                        f"复核被否决过的 ({int(math.floor(nx))},{int(math.floor(nz))})")
+                    self.group = None
+                    self.group_steps = 0
+                    return
                 # 第 5 条 B7：算一遍 左/前/右 哪个方向的落点格是干净的，留给下一次决策
                 clean = []
                 for label, dyaw in (("前", 0.0), ("左", -90.0), ("右", 90.0)):
@@ -2298,9 +2667,11 @@ class TreeStage:
                         self.group = 1 if _side == "左" else 2
                         self.group_steps = 0
                     else:
-                        self.say("左右也都不干净 → 这一下不绕，硬转 30° 让模型换方向")
-                        self.group = 5
-                        self.turn_left = 30.0
+                        # [我] 2026-12-03 定：左右都不干净（三个方向全被封）→ **能退就退**，
+                        #   不要再"硬转 30°"原地打转（run151 就是这么原地否决 106 次的）。
+                        self.say("前后左右都被标过水/危险 → 本地后退一格（能退就退）")
+                        self.group = 14
+                        self.group_steps = 0
         elif idx in (4, 5, 6, 7, 8, 9):
             self.turn_left = {4: -30.0, 5: 30.0, 6: -90.0, 7: 90.0, 8: -15.0, 9: 15.0}[idx]
         elif idx in (10, 11, 12):
@@ -2582,5 +2953,10 @@ class TreeStage:
         self.face_try = 0
         self.chop_stall = 0
         self.near_locked = False          # 这棵树砍完 → 近档标记清掉，下一棵重新判
+        # [我] 2026-12-03 定：这棵树已经砍完了 → **解除锁树**，否则下面那条"砍完扫一圈"
+        #   会被 `not has_tree` 挡住，一直等到这棵树被放弃才扫（run158 就是这样：
+        #   步 558 砍完，直到步 964 放弃这棵树才扫，视频里根本看不到扫）。
+        self.has_tree = False
+        self.sweep_pending = True         # ⑦ 砍完一棵 → 下一拍本地扭头扫一圈找近树
         # C4：复位平视（俯仰回 0）
         self._checking_pitch = 0.0
