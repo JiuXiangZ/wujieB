@@ -134,7 +134,8 @@ CRAFT_INDEX = {               # 官方 action_items.json 的 craft_smelt_items �
 CRAFT_COOLDOWN = 3            # 发一次合成后等几步再读背包
 PLACE_COOLDOWN = 3            # 放置工作台后等几步再看 nearby_tools
 CRAFT_RETRY_MAX = 6           # 同一目标连续无进展几次就放弃
-TABLES_WANTED = 2             # 工作台做 2 张：1 张地面用，1 张带到矿井下用
+TABLES_WANTED = 1             # 工作台只做 1 张（[我] 2026-12-03 定）：合成完就拆回背包，
+                              # 同一张带到矿井下继续用；以前做 2 张是留备用，没必要。
                               # （实测：只做 1 张时，挖到地下 5 格后 table 超出范围，
                               #   stone_pickaxe 的 craft[207] 连发几十次全部无效）
 PLACE_PITCH = 50              # 放置前先低头 50°，让准心落在脚前地面的顶面
@@ -147,10 +148,9 @@ STALL_MAX = 40                # 看门狗：连续多少步「动作一样 + 位
 # ============ 下挖参数 ============
 DIG_MAX = 500                 # 下挖步数上限，防止无限挖
 STONE_NEED = 3                # 单把石镐：3 圆石
-STONE_PICKS_WANTED = 7       # [我] 2026-11-19 定：按 350 格矿道目标配 7 把石镐
-                             # （一把 131 点 ≈ 54 格，矿道 2.4 点/格）；圆石需求随之 = 7×3+8 = 29
-STICKS_WANTED = 20           # [我] 2026-11-19 定：木棍必须备到 20 根。
-                             # 账：7 把石镐 14 + 木镐 2 + 铁镐 2 + 火把 1 = 19 根（取整到一副 20 根）
+STONE_PICKS_WANTED = 7       # 按 350 格矿道目标配 7 把石镐（一把 131 点 ≈ 54 格，
+                             # 矿道 2.4 点/格）。石镐数只影响圆石，不影响木板：
+                             # 木棍一次合成给 4 根，6 把(17 根)和 7 把(19 根)都是合 5 次。
 FURNACE_NEED = 8              # 熔炉：8 圆石
 
 # ---------- 第三种下矿法 · PAIR（两格交界下挖法，用户方案 2026-11-11）----------
@@ -183,9 +183,12 @@ TUN_MINE_MAX = 100       # 水平矿道：单个方块最多攻击步数
 TUN_RETREAT_MAX = 4      # 回退循环最多几轮（每轮沿来路退 3 格）
 TUN_RETREAT_CELLS = 3    # 每轮回退几格
 TUN_NO_ORE_MAX = 20      # 连续挖多少格没见矿就换方向
-TUN_MAX_STEPS = 6000     # 水平矿道总步数上限（2026-11-12 由 1500 提高：
-                         # 1500 步只够挖 30 格，撞矿概率太低；正式局无步数上限，
-                         # 受 3600 秒约束，6000 步 ≈ 130 格）
+TUN_MAX_STEPS = 30000    # 水平矿道总步数上限（[我] 2026-12-03 定：6000 → 30000）
+                         # 6000 步只够挖 75~95 格，而目标口径是 350 格 / 7 把石镐
+                         # （`README` 4.8：350 格 ≈ 92% 命中）。按 63~83 步/格，
+                         # 350 格 ≈ 22000~29000 步，取 30000 留余量；
+                         # 正式局 3600 秒 ≈ 9 万步，仍在预算内。
+                         # （原注释：2026-11-12 由 1500 提高）
 PICK_RANK = {"wooden_pickaxe": 1, "stone_pickaxe": 2, "iron_pickaxe": 3}
 # 拆工作台「砍多少步算打不破」：工作台硬度 2.5，徒手/镐敲都约 75 tick = 75 步
 # （石头 1.5 硬度实测 17~22 步就破，对得上「1 步 = 1 tick」）。
@@ -202,7 +205,8 @@ SMELT_PREPLACE_TABLE = True
 # 作用：进水平矿道时强制一个初始掘进方向，用来在短场景里直奔已知矿脉、
 # 验证「矿脉 → 熔炉 → 熔 3 锭 → 铁镐」这段下游链路。
 # 依据：体素诊断显示 seed 44 出生点 +z 方向 13 格处有 8 块铁（(-7,53,257) 一窝）。
-TUN_FORCE_HDIR = (0, 1)
+TUN_FORCE_HDIR = None    # [我] 2026-12-03 关掉：以前是 (0, 1)，强制矿道朝 +z 去凑 seed 44
+                         # 那窝铁，属验证用临时开关。关掉后按实际朝向掘进。
 TUN_ADV_CLEARS_MAX = 12  # 同一处最多清几次（沙砾会连锁塌落，4 次不够）→ 超了才停手
 TUN_STABLE = 2           # 「准心不再命中该格」要连续几步才算稳定（防读数抖动误判）
 # 沙土类（沙砾/沙子）：镐对它没有加速，破一块照样约 18 步，但**照样扣 1 点耐久**。
@@ -3771,6 +3775,8 @@ class Agent:
         self.tun_craft_cob = 0      # 上次退出时的圆石数（判断有没有真的补上）
         # ---- ⑦ 矿脉收尾（整局级，不能被「隧道重启」清掉）----
         self.vein_last_ore = None   # 最后打掉的那块矿（收尾时熔炉的目标格）
+        self.vein_open = set()      # [我] 2026-12-03：已知是空的格（挖过/已通），选矿点时跳过
+        self.vein_known = []        # [我] 2026-12-03：扫到但够不着的矿（只记坐标，等挖到同一层再挖）
         self.vein_cap_failed = False  # 收尾放熔炉失败过一次就不再反复重试
         self.furnace_ready = False  # 熔炉已放好 → 不再挖矿（等熔炼模块接手）
         self.smelt_skip_preplace = False  # 例外收尾（地板矿）时才跳过"熔炼前预放工作台"
@@ -3889,6 +3895,14 @@ class Agent:
         self.table_aim_extra = 0    # 「台子在熔炉正下方」时额外低头的次数（最多 3）
         self.tbl_ground = None      # 放置时被对准的那一格（工作台在它正上方）
         self.need_teardown = False  # 工作台放在井里，合成完必须拆掉（否则堵住下挖）
+        # ---- 工作台事务「矿道模式」：台子放到正后方那一格（[我] 2026-12-03 批准）----
+        self.tt_stage = None        # None / FACE / AIM / PLACE / VERIFY / RESTORE
+        self.tt_cell = None         # 正后方那一格的地板格 (x, y, z)
+        self.tt_table = None        # 工作台落点 = 地板格正上方一格
+        self.tt_yaw0 = None         # 进事务前的朝向（拆完转回去继续挖）
+        self.tt_tries = 0           # 瞄准 / 放置重试次数
+        self.tt_break = 0           # 拆台已攻击步数
+        self.tt_before = 0          # 放置前的台子数量（成功判据：少了 1 张）
         self.pair_base_yaw = None   # 基准朝向（轴线按它定义，每层摆回它）
         self.pair_target = None     # 当前目标格（一律取自准心 traced_block）
         self.perc = EnvPerception()   # 独立感知模块：只给事实，不做决策
@@ -4999,16 +5013,45 @@ class Agent:
         """v3.3：终局目标改为铁镐。木镐/石镐/熔炉只是中间站，不再当作「完成」。"""
         return self.inv_counts(observation).get("iron_pickaxe", 0) >= 1
 
+    def has_furnace(self, observation):
+        """熔炉算「有」的条件：背包里有一张，**或者已经放进世界里**（收口放好的那张）。
+
+        [我] 2026-12-03：原来只看背包 —— 熔炉放进矿格后背包就变 0，
+        于是规划层一直认为「还缺熔炉」，反复要补合成、反复把台子搬进矿道
+        （world-mjnt9xsx 就是这么把台子搬丢、最后合不出铁镐的）。
+        """
+        if self.inv_counts(observation).get("furnace", 0) >= 1:
+            return True
+        return bool(self.furnace_ready) or self.furnace_pos is not None
+
     def cobble_need(self, observation):
-        """还差多少圆石：石镐 3 + 熔炉 8，已有则不重复计。"""
+        """还差多少圆石。**分两批**（[我] 2026-12-03 定）：
+
+        第一批 = 第 1 把石镐 + 熔炉（3 + 8 = 11 块）——攒够就在井里当场做，
+                  有了石镐挖石头快一倍多，熔炉也早点到位；
+        第二批 = 剩下的石镐（第 2~7 把，每把 3 块）——按累计获得算，磨坏的不再补，
+                  井里或矿道里够料就补。
+
+        为什么要分批：以前一次性要 29 块（21+8），而 PAIR 挖到 y=52 只攒到约 15 块，
+        于是先把石镐合掉、熔炉一块不剩 → 熔炉做不出来。
+        """
         inv = self.inv_counts(observation)
-        need = 0
         picks = inv.get("stone_pickaxe", 0)
-        if picks < STONE_PICKS_WANTED:          # 两把石镐（耐久不够一把用完整局）
-            need += STONE_NEED * (STONE_PICKS_WANTED - picks)
-        if inv.get("furnace", 0) < 1:
-            need += FURNACE_NEED
-        return need
+        peak = max(self.picks_peak, picks)      # 累计获得口径（磨坏不减）
+        furnace = 1 if self.has_furnace(observation) else 0
+        # ---- 第一批：第 1 把石镐 + 熔炉 ----
+        if peak < 1 or furnace < 1:
+            need = 0
+            if peak < 1:
+                need += STONE_NEED
+            if furnace < 1:
+                need += FURNACE_NEED
+            return need
+        # ---- 第二批：剩下的石镐 ----
+        rest = STONE_PICKS_WANTED - peak
+        if picks < 1:
+            rest = max(rest, 1)                 # 一把都不剩 → 至少补一把
+        return STONE_NEED * max(rest, 0)
 
     def best_pickaxe(self, observation):
         """背包里最好的镐 (slot, name)；没有则 (None, None)。"""
@@ -5120,7 +5163,8 @@ class Agent:
         inv = self.inv_counts(observation)
         cob = int(inv.get("cobblestone", 0) or 0)
         picks = int(inv.get("stone_pickaxe", 0) or 0)
-        furnace = int(inv.get("furnace", 0) or 0)
+        # [我] 2026-12-03：熔炉放进世界后背包是 0，判「还要不要补合成」必须认「已放好」
+        furnace = 1 if self.has_furnace(observation) else 0
         if self.picks_peak >= STONE_PICKS_WANTED and furnace >= 1:
             return False                      # 3x3 已经没得做了
         # ① 安全阀：手上一把镐都没有 → 立刻退出补（哪怕只够合一把）
@@ -5257,6 +5301,20 @@ class Agent:
                 ore = [(1 if slot in self.TUN_SCAN_LOW else 0, i, slot, c)
                        for i, (n, c, slot) in enumerate(self.tun_seen)
                        if n == "iron_ore" and c[0] is not None]
+                # [我] 2026-12-03：**只挖够得着的矿**。射线能穿过空气看很远，
+                # 会把"隔着好几层看见的矿"也报进来（world-do037l50：人在 y=52、
+                # 矿在 y=45，差 7 格，当成第一块矿反复瞄，448 行白耗）。
+                # 够得着 = 垂直差 ≤1 格（身体占的那两层）且水平距离 ≤3 格（攻击约 3.5 米）。
+                near, far = [], []
+                for item in ore:
+                    (near if self._ore_reachable(observation, item[3]) else far).append(item)
+                for _p, _j, _s, c in far:
+                    if tuple(c) not in self.vein_known:
+                        self.vein_known.append(tuple(c))
+                if far:
+                    print(f"[TUN2] step={self.step} 扫到 {len(far)} 处够不着的矿"
+                          f"（垂直差>1 或水平>3 格）→ 先记账，不挖", flush=True)
+                ore = near
                 ore.sort(key=lambda item: (item[0], item[1]))
                 if ore:
                     # 熔炉已经放好 → 不再挖矿（交给熔炼模块）
@@ -5387,6 +5445,12 @@ class Agent:
 
         # ---- 4 · 居中（两轴）----
         if self.tun_v2_stage == "CENTER":
+            # [我] 2026-12-03：横移是**相对当前朝向**解释的，朝向不先摆回掘进轴，
+            # 横移就会跑到另一条轴上（world-990hb83a：FLOOR 用 aim_at 把朝向拧到 75°，
+            # 紧接着右移 12 步 → z 从 246.27 漂到 243.90、贴到侧墙，之后清 12 次也走不动）。
+            act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+            if act is not None:
+                return act
             tgt = self.tun_target or (int(math.floor(px)), int(math.floor(pz)))
             move = self._tun_center_move(observation, tgt[0] + 0.5, tgt[1] + 0.5)
             if move is not None and self.tun_center_try < 12:
@@ -5427,6 +5491,18 @@ class Agent:
                               f"{TUN_ADV_CLEARS_MAX} 次仍走不过去 → 停手", flush=True)
                         self.tun_v2_stage = None
                         self.mark_dig_failed()
+                        return list(NOOP)
+                    # [我] 2026-12-03：准心打到 3.5 米外的东西时不许直接开打
+                    # （攻击有效距离约 3.5 米，实测 5.49 米连打 100 步一点没动）。
+                    # 先把朝向摆回掘进轴，让准心重新落在近处那格再看。
+                    if dist is not None and float(dist) > REACH:
+                        print(f"[TUN2] step={self.step} 准心打到 {float(dist):.2f} 米外的 "
+                              f"{name}（超过攻击距离 {REACH} 米）→ 先回正朝向再判断",
+                              flush=True)
+                        act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+                        if act is not None:
+                            return act
+                        self.tun_adv_stuck = 0
                         return list(NOOP)
                     blk = cur if (cur is not None and name not in NO_HIT) else u
                     self.tun_block = (int(blk[0]), int(blk[1]), int(blk[2]))
@@ -5633,6 +5709,17 @@ class Agent:
         self.tun_v2_stage = "RESTORE_TUN"
         return list(NOOP)
 
+    def _ore_reachable(self, observation, cell):
+        """这块矿现在够不够得着：垂直差 ≤1 格（身体占的两层）且水平距离 ≤3 格。
+
+        攻击有效距离实测约 3.5 米；射线能穿过空气看到很远的矿，
+        那种只该记账、不该当挖矿目标（[我] 2026-12-03）。
+        """
+        px, py, pz = observation["position"]
+        if abs(cell[1] - int(math.floor(py))) > 1:
+            return False
+        return math.hypot(cell[0] + 0.5 - px, cell[2] + 0.5 - pz) <= 3.0
+
     def vein_start(self, observation, cell, slot, pending=None):
         """扫描发现第一块矿 → 建矿脉状态。
 
@@ -5670,11 +5757,20 @@ class Agent:
         return True
 
     def _vein_pending_or_done(self, observation, why):
-        """这段矿挖不下去 → 先改试本轮扫描到的其它矿；全都不行才回矿道。"""
+        """这段矿挖不下去 → 先改试本轮扫描到的其它矿；全都不行才回矿道。
+
+        [我] 2026-12-03：**已知是空的格直接跳过**。上一局就是拿「同列另一格」
+        （已经被挖成空腔的那格）当矿点去瞄 → 准心穿过它打到下面的石头 →
+        判「对不准」→ 整窝放弃，背包只有 2/3。
+        """
         v = self.vein
         rest = list(v.get("pending") or [])
         while rest:
             slot, cell = rest.pop(0)
+            if tuple(cell) in self.vein_open:
+                print(f"[VEIN] step={self.step} 备选 {cell} 已经是空的（挖过/已通）→ 跳过",
+                      flush=True)
+                continue
             print(f"[VEIN] step={self.step} {why} → 改试此轮扫到的另一处 {cell}",
                   flush=True)
             if self._vein_begin(observation, cell, slot):
@@ -5726,6 +5822,36 @@ class Agent:
         # ---- 1 · 坐标对准 → 破坏目标矿 ----
         if v["stage"] == "MINE":
             t = v["target"]
+            # [我] 2026-12-03：**先按「哪一档 + 站多远」反推站位**，再瞄。
+            # 只有 15° 一档，算出来的角度表达不出来；反过来先挑一档，
+            # 再算出"站在离矿块多远射线正好穿过它"，就能必然命中：
+            #   d = (眼高 − 矿块中心高度) / tan θ
+            if not v.get("stand_done"):
+                eye = int(math.floor(py)) + 1.62
+                vert = eye - (t[1] + 0.5)
+                dx = t[0] - cx
+                dz = t[2] - cz
+                ux, uz = ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dz) \
+                    else (0, (1 if dz > 0 else -1))
+                stand = None
+                for th in (45, 60, 75, 30):
+                    d = vert / math.tan(math.radians(th))
+                    if 1.0 <= d <= 4.0:
+                        stand = (t[0] + 0.5 - ux * d, t[2] + 0.5 - uz * d, th, d)
+                        break
+                if stand is not None:
+                    v["stand_th"] = stand[2]
+                    gap = math.hypot(stand[0] - px, stand[1] - pz)
+                    if gap > 0.25 and v.get("stand_n", 0) < 20:
+                        v["stand_n"] = v.get("stand_n", 0) + 1
+                        act = self._walk_to_xz(observation, stand[0], stand[1], tol=0.2)
+                        if act is not None:
+                            if v["stand_n"] == 1:
+                                print(f"[VEIN] step={self.step} 反推站位：档位 {stand[2]}°"
+                                      f" → 站到 ({stand[0]:.2f},{stand[1]:.2f})"
+                                      f"（距矿 {stand[3]:.2f} 格）", flush=True)
+                            return act
+                v["stand_done"] = True
             yb, pb = EnvPerception.aim_at(observation, *t)
             if (yb != 0 or pb != 12) and v["aim"] < 12:
                 v["aim"] += 1
@@ -5735,6 +5861,10 @@ class Agent:
                 v["atk"] = v.get("atk", 0) + 1
                 return [0, 0, 0, 12, 12, 3, 0, 0]
             if not v.get("atk"):
+                # [我] 2026-12-03：准心穿过目标格、正打到它下面那格 = 这块已经是空的
+                # （挖过/已通）→ 记下来，以后别再拿它当矿点。
+                if cur == (t[0], t[1] - 1, t[2]):
+                    self.vein_open.add(tuple(t))
                 print(f"[VEIN] step={self.step} 铁矿 {t} 对不准（准心={name}{cur}）",
                       flush=True)
                 return self._vein_pending_or_done(observation, "对不准")
@@ -5779,6 +5909,7 @@ class Agent:
                 return [0, 0, 0, 12, 12, 3, 0, 0]
             v["pair_low"] = min(oy, p[1])
             self.cavity_other = tuple(p)      # 两格空腔的另一格（放工作台用）
+            self.vein_open.add(tuple(p))      # [我] 2026-12-03：这格已经是空的了，别再当矿点
             print(f"[VEIN] step={self.step} a：同列另一格 {p} 已通 → 两格高", flush=True)
             v["stage"], v["aim"] = "FALL", 0
             return list(NOOP)
@@ -5988,8 +6119,19 @@ class Agent:
         return self.inv_counts(observation).get("iron_ore", 0) >= self.VEIN_NEED
 
     def _vein_enter_cap(self, observation, cell):
-        """建收尾状态：目标格 = 最后打掉的那块矿的坐标（熔炉放这里）。"""
-        px, _, pz = observation["position"]
+        """建收尾状态：目标格 = 最后打掉的那块矿的坐标（熔炉放这里）。
+
+        [我] 2026-12-03：**矿在脚下方那一层时，熔炉要往上放一格**。
+        熔炉落在脚下方（y0−1）时，头部到方块中心差 2.12 格 > 环境允许的 1.86 格，
+        永远识别不了（`game-reference` §12 已算过；真机 world-ff0jtcjo 步 6858 就是这么失败的）。
+        改放到矿格正上方那格（= 人脚同层），既看得见也够得着。
+        """
+        px, py, pz = observation["position"]
+        y0 = int(math.floor(py))
+        if cell[1] < y0:
+            print(f"[VEIN] step={self.step} 最后一块矿在脚下方 ({cell}) → 熔炉改放它上方"
+                  f" {(cell[0], cell[1] + 1, cell[2])}（脚下方那格环境认不出）", flush=True)
+            cell = (cell[0], cell[1] + 1, cell[2])
         cx, cz = int(math.floor(px)), int(math.floor(pz))
         ox, oy, oz = cell
         dx, dz = ox - cx, oz - cz
@@ -6084,6 +6226,12 @@ class Agent:
                     print(f"[VEIN] step={self.step} 走不进矿格 → 直接退出来放", flush=True)
                     v["picked"] = True
             # ② 退到 (目标列 − u) 那一列的中心：站位规范化
+            # [我] 2026-12-03：人如果**正站在矿格里**，直接后退几步退出去 ——
+            # 1 格宽矿道里按列中心横移经常走不动（world-wn44hmx4 步 3269：
+            # 人在目标格、四个面都放不下熔炉，因为熔炉有碰撞箱、那格被自己占着）。
+            if (cx, cz) == (tx, tz) and v.get("exit_back", 0) < 8:
+                v["exit_back"] = v.get("exit_back", 0) + 1
+                return [2, 0, 0, 12, 12, 0, 0, 0]        # 后退（沿当前朝向的反方向）
             wx, wz = tx - ux, tz - uz
             if (cx, cz) != (wx, wz):
                 if v["back"] < 40:
@@ -6143,6 +6291,21 @@ class Agent:
             if slot is None:
                 self.vein_cap_failed = True
                 return self._vein_done("背包里没有熔炉，无法放置")
+            # [我] 2026-12-03：**目标格不能是自己站的那两格**（熔炉有碰撞箱，放进去必被拒）。
+            # 原来这条约束只写在一套「通用放置」里（plan_place_target），
+            # 熔炉这套走的是自己算面+法线，没经过它 → 约束没生效（world-wn44hmx4 步 3269）。
+            if t in self.body_cells(observation):
+                if v.get("exit_back", 0) >= 8:
+                    # 退不出去（死角/一格深的口袋）→ 改走「面前挖一格、把熔炉放进去」那套
+                    print(f"[VEIN] step={self.step} 目标格一直被自己占着且退不出去 → "
+                          f"改走「面前挖一格再放熔炉」", flush=True)
+                    self.smelt_skip_preplace = True
+                    v["stage"], v["aim"] = "CAP_LOW", 0
+                    return list(NOOP)
+                print(f"[VEIN] step={self.step} 目标格 {t} 正被自己占着 → 先退出去再放",
+                      flush=True)
+                v["stage"] = "CAP"
+                return list(NOOP)
             # [我] 2026-11-17：改用落点算法 —— 由「人→目标格」方向定面序，
             # 且必须算准「命中格 + 法线 == 目标格」才发动作（不再固定面序瞎赌）
             faces = [f for f, _n in self.place_face_order(observation, t)]
@@ -6673,6 +6836,14 @@ class Agent:
                 return "TABLE"
             return "CRAFT"
 
+        # [我] 2026-12-03：台子还立在地上，就必须**先拆回**再决定去挖还是去合。
+        # 这条必须排在「去挖」之前 —— 原来排在后面，一旦进了 PAIR 就把 placed_table
+        # 清成 False，need_teardown 再也没人执行，台子就永久留在世界里（world-70f3iopn）。
+        if self.placed_table and self.need_teardown and not self.table_needed(observation):
+            if self.tbl_stage is None:
+                self.tbl_stage = "BREAK"
+            return "TABLE"
+
         # 木镐之后：圆石不够就去挖，够了就去合成石镐 / 熔炉
         # 挖矿停手不再是永久放弃：隔 DIG_RETRY_STEPS 步、且未超重试上限时，允许再挖
         can_dig = (not self.dig_failed) or (
@@ -6699,12 +6870,6 @@ class Agent:
                     self.tbl_stage = "ALIGN"
                 return "TABLE"
             return "CRAFT"
-        # 已经不需要 3x3 了：放在那里的工作台按约定破坏回收（所有情况都拆）
-        if self.placed_table and self.need_teardown:
-            if self.tbl_stage is None:
-                self.tbl_stage = "BREAK"
-            return "TABLE"
-
         # 铁器档（2026-11-12 新增 ⑤⑥）：
         #   已到目标深度 → 开水平矿道挖铁；还没到深度 → 继续用 PAIR 往下挖
         if inv.get("iron_ore", 0) < IRON_NEED and self.iron_done:
@@ -6742,7 +6907,8 @@ class Agent:
                     or inv.get("iron_pickaxe", 0) >= 1)
         return ((not has_pick)
                 or (inv.get("stone_pickaxe", 0) < 1 and cob >= STONE_NEED)
-                or (inv.get("furnace", 0) < 1 and cob >= FURNACE_NEED)
+                # [我] 2026-12-03：熔炉放进世界后背包就是 0，不能再用背包判「有没有熔炉」
+                or (not self.has_furnace(observation) and cob >= FURNACE_NEED)
                 # [我] 2026-11-18：第二把石镐也是 3x3 配方，必须把工作台算进来，
                 # 否则 next_craft 想合第二把镐却没有台子 -> craft 连败、规划死循环
                 # 判据用「累计获得」：累计已够 2 把就不再要求台子。
@@ -6772,7 +6938,7 @@ class Agent:
                      or inv.get("stone_pickaxe", 0) >= 1
                      or inv.get("iron_pickaxe", 0) >= 1)
         stone_pick = inv.get("stone_pickaxe", 0) >= 1
-        furnace = inv.get("furnace", 0) >= 1
+        furnace = self.has_furnace(observation)    # 背包里有 or 已经放进世界里
 
         if self.craft_done(observation):
             return None                                    # 铁镐到手，收工
@@ -6814,18 +6980,14 @@ class Agent:
                 return ("craft", "planks") if logs > 0 else None
             return ("craft", "wooden_pickaxe")
 
-        # 2.5) 木棍先备到 12 根（[我] 2026-11-17：多合一次，后面熔炼/火把/铁镐都够）
-        if sticks < STICKS_WANTED:
-            if planks < 2:
-                if logs > 0:
-                    return ("craft", "planks")
-                return None
-            return ("craft", "stick")
+        # 2.5) 木棍不再预先囤货（[我] 2026-12-03 定：没有「备到 20 根」这个要求）。
+        #      每个 3×3 配方自己在下面判「木棍够不够 2 根，不够就合一次」——
+        #      一次合成是 2 板 → 4 棍，正好够两把镐，不会把留给熔炼的木板吃掉。
 
-        # 3) 石镐 ×2（每把 3 圆石，不够就返回 None 交给 DIG）
-        # [我] 2026-11-18：按「累计获得」判（含开局预设那把），磨坏一把不再补；
-        # 但一把都不剩时必须能再合（否则没法干活）。
-        if self.picks_peak < STONE_PICKS_WANTED or inv.get("stone_pickaxe", 0) < 1:
+        # 3) 第一批 · 第 1 把石镐：石头一够 3 块就合（换掉木镐，挖石头快一倍多）
+        #    [我] 2026-12-03：把「第 1 把石镐 + 熔炉」和「剩下的石镐」分成两批，
+        #    熔炉不再排在第 7 把石镐之后（以前要 29 块才轮得到 → 熔炉永远不够料）。
+        if inv.get("stone_pickaxe", 0) < 1:
             if sticks < 2:
                 if planks < 2:
                     return ("craft", "planks") if logs > 0 else None
@@ -6834,11 +6996,22 @@ class Agent:
                 return None
             return ("craft", "stone_pickaxe")
 
-        # 4) 熔炉（8 圆石）
+        # 4) 第一批 · 熔炉（8 圆石）
         if not furnace:
             if cob < FURNACE_NEED:
                 return None
             return ("craft", "furnace")
+
+        # 5) 第二批 · 剩下的石镐（第 2~7 把）：按「累计获得」判，磨坏一把不再补；
+        #    但一把都不剩时必须能再合（否则没法干活）。
+        if self.picks_peak < STONE_PICKS_WANTED or inv.get("stone_pickaxe", 0) < 1:
+            if sticks < 2:
+                if planks < 2:
+                    return ("craft", "planks") if logs > 0 else None
+                return ("craft", "stick")
+            if cob < STONE_NEED:
+                return None
+            return ("craft", "stone_pickaxe")
 
         return None
 
@@ -6866,7 +7039,18 @@ class Agent:
             self.craft_none = 0
             inv_now = self.inv_counts(observation)
             need_cob = self.cobble_need(observation)
-            if inv_now.get("wooden_pickaxe", 0) >= 1 and need_cob > 0:
+            # [我] 2026-12-03：矿道里补合成做完 → 先把身后那张台子拆掉再回矿道，
+            # 不许带着台子直接甩给 PAIR（既堵路，也违反"工作台一律回收"）。
+            if self.tun_v2_stage is not None and self.placed_table and self.need_teardown:
+                self.tbl_stage = "BREAK"
+                self.phase = "TABLE"
+                print(f"[TABLE2] step={self.step} 矿道补合成做完 → 先拆身后台子再回矿道",
+                      flush=True)
+                return list(NOOP)
+            # [我] 2026-12-03：判据改成「圆石真的不够」才去挖。原来只看 need_cob > 0，
+            # 圆石已经 42/11 了还强制回 PAIR → PAIR 到 52 层又交接回 CRAFT，空转（world-imy2vre9）。
+            if (inv_now.get("wooden_pickaxe", 0) >= 1
+                    and need_cob > inv_now.get("cobblestone", 0)):
                 # 有木镐、缺的是圆石 → 该去挖，不该回砍树
                 # （seed 44 实测：圆石 0/11 却在「砍树 ↔ 合成」之间来回，3500 步一步没挖）
                 self.dig_failed, self.dig_fail_at = False, None
@@ -6887,6 +7071,20 @@ class Agent:
                       f"{observation['position'][1]:.1f}，目标 {PAIR_TARGET_Y}）→ 继续往下挖",
                       flush=True)
                 return list(NOOP)
+            # [我] 2026-12-03：合成是**打断**，合完必须回到被打断的那件事——
+            # 还没到目标深度 → 回 PAIR 继续往下挖；到了深度 → 回矿道继续掘进。
+            # 绝不能回地面砍树。
+            if self.iron_done:
+                self.phase = "TUNNEL"
+                print(f"[NAV] step={self.step} 料够但这一步推不出合成 → 回矿道继续挖",
+                      flush=True)
+            else:
+                self.dig_probe = 0          # PAIR 从 ALIGN 重新开局，不继承半挖状态
+                self.dig_steps = 0
+                self.phase = "PAIR"
+                print(f"[NAV] step={self.step} 料够但这一步推不出合成 → 回 PAIR 继续往下挖",
+                      flush=True)
+            return list(NOOP)
             self.phase = "S0"
             self.tree_wp, self.walk = None, 0
             print(f"[NAV] step={self.step} 合成缺素材（圆石 {inv_now.get('cobblestone', 0)}"
@@ -6894,6 +7092,31 @@ class Agent:
             return list(NOOP)
 
         kind, name = plan
+
+        # [我] 2026-12-03：工作台一律走「放 → 合 → 拆回」那套（table_task），
+        # 这里不再自己放。craft() 的老放置路径不设 need_teardown、也不记台子落在哪一格，
+        # 合完木镐那张台子就留在世界里了（world-imy2vre9 丢掉唯一那张台子就是这么来的）。
+        if kind == "place":
+            self.tbl_stage = "ALIGN"
+            self.tbl_a, self.tbl_b = None, None
+            self.phase = "TABLE"
+            print(f"[NAV] step={self.step} 要放 {name} → 转工作台事务（放→合→拆回）",
+                  flush=True)
+            return list(NOOP)
+
+        # [我] 2026-12-03：台子没放出来就不许发 3×3 合成（发了也无效，实测连发 2500 次、
+        # 烧掉约 1 万步：world-xyb49p8i 步 3083 起）。直接回去挖，等下次有地方放再来。
+        if kind == "craft" and name in TABLE_3X3 and not self.placed_table:
+            print(f"[CRAFT] step={self.step} 没有放好的工作台 → 不发 {name} 合成，先回去挖",
+                  flush=True)
+            self.craft_target, self.craft_tries = None, 0
+            self.craft_wait = 0
+            if self.iron_done:
+                self.phase = "TUNNEL"
+            else:
+                self.dig_probe, self.dig_steps = 0, 0
+                self.phase = "PAIR"
+            return list(NOOP)
 
         # 3x3 物品合成前，必须让准心真的对上工作台。
         # 依据 NearbyCraftCommandsImplementation.hasNearbyCraftingTable：
@@ -8482,7 +8705,19 @@ class Agent:
                 self.smelt_stage, self.smelt_try = "TOCHK", 0
                 return list(NOOP)
             if inv.get("planks", 0) < 2:
+                # [我] 2026-12-03：木板不够但背包还有原木 → 先解一根（1 原木 = 4 板）。
+                # 上一局 world-_q1bq5th 铁锭都熔够了（3/3），却因为"木板 1 块、原木 3 根"
+                # 直接放弃，差一步没合出铁镐。
+                if (inv.get("log", 0) + inv.get("log2", 0)) >= 1:
+                    n = getattr(self, "smelt_plank_try", 0) + 1
+                    self.smelt_plank_try = n
+                    if n > 4:
+                        return self._smelt_give_up("原木解不出木板")
+                    print(f"[SMELT] step={self.step} 木板不够但还有原木 → 先解一根"
+                          f"（第 {n} 次）", flush=True)
+                    return [0, 0, 0, 12, 12, 4, CRAFT_INDEX["planks"], 0]
                 return self._smelt_give_up("木板不足，做不出木棍")
+            self.smelt_plank_try = 0
             self.smelt_try += 1
             if self.smelt_try > 4:
                 return self._smelt_give_up("木棍合成多次无效")
@@ -8501,6 +8736,17 @@ class Agent:
                 return self._smelt_give_up("铁锭不足，无法合成铁镐")
             if inv.get("stick", 0) < 2:
                 return self._smelt_give_up("木棍不足，无法合成铁镐")
+            # [我] 2026-12-03：铁镐是 3×3，**没台子就先放台子**，不许空发合成。
+            # （world-mjnt9xsx 就是没台子还连发 8 次 craft[146]，铁镐一步之差没了。）
+            if self.slot_of(observation, "crafting_table") is not None:
+                print(f"[SMELT] step={self.step} 合铁镐前先把工作台放好", flush=True)
+                self.smelt_stage, self.smelt_try = "TABLE_PRE", 0
+                self.tblpre_i, self.tblpre_face = 0, 0
+                self.tblpre_aim, self.tblpre_pending = 0, False
+                self.tblpre_dig, self.tblpre_mine = None, 0
+                return list(NOOP)
+            if self.table_at is None:
+                return self._smelt_give_up("没有可用的工作台，合不了铁镐")
             if self.table_at is not None:
                 # [我] 2026-11-18：台子在熔炉正下方时，瞄中心会被上方熔炉擦挡 →
                 # 用「绝对角度 + 压低偏移」逐步压低，且每步都保持住（不被拉回中心）。
@@ -8763,6 +9009,222 @@ class Agent:
     #   ⑥ BREAK   合成完把工作台打掉（不拆就堵住下挖：那格永远挖不穿）
     #   ⑦ RESTORE 走回原位、恢复朝向与俯仰，交给 PAIR 继续下降
     # ======================================================================
+    # ============ 工作台事务「矿道模式」（[我] 2026-12-03 批准）============
+    def _table_tunnel(self, observation):
+        """在 1 格宽的水平矿道里补合成：台子放到**身后第 2 格**（放不下再退第 3 格），
+        合完拆掉捡回背包再继续挖。
+
+        为什么必须这样：矿道只有 1 格宽、2 格高，PAIR 那套「人站 a 格、台放旁边 b 格」
+        里的 b 一定是实心墙 → 放置必失败。身后那一格的地板实心、上方是空的，
+        正好是「命中格 + 朝上法线」的合法落点；放远两格是为了离自己的身体够远
+        （碰撞箱半宽 0.30，放相邻格时只要站偏 0.30 就会被判"目标格有实体"而拒绝）。
+        """
+        inv = self.inv_counts(observation)
+        hit = observation.get("crosshair_hit") or {}
+        name = hit.get("block_name")
+        raw = (hit.get("traced_block_x"), hit.get("traced_block_y"),
+               hit.get("traced_block_z"))
+        cur = tuple(int(v) for v in raw) if raw[0] is not None else (None, None, None)
+        px, py, pz = observation["position"]
+        yaw = observation["orientation"]["yaw"]
+
+        # ---------- 0 · 初始化：候选落点（[我] 2026-12-03：放远一点） ----------
+        # 一律放「身后第 2 格」，放不下再退到第 3 格 —— 身体离目标 ≥1.5 格，绝不会被自己挡住。
+        # 不能放相邻那格：玩家碰撞箱半宽 0.30，站偏过 0.30 就探进邻格，
+        # 环境判「目标格有实体」直接拒绝（world-4ien5jb1 步 2463：z=302.26 探进去 0.04 格，
+        # 同位置重试 4 次全失败）。
+        if self.tt_cell is None and self.tbl_stage != "BREAK":
+            cx, cz = int(math.floor(px)), int(math.floor(pz))
+            ux, uz = self.tun_hdir or (0, 1)
+            fy = int(math.floor(py)) - 1
+            # [我] 2026-12-03：候选只用**真实走过的格**（tun_path 记的），不按朝向硬算 ——
+            # 矿道刚转过弯时"身后 2 格"可能还是没挖过的岩层，射线被实心块挡住，
+            # 永远瞄不到地板（world-xyb49p8i 步 3028：准心打到自己侧后方的石头）。
+            back = [c for c in reversed(self.tun_path) if tuple(c) != (cx, cz)][:2]
+            # 先试更靠后那一格（离身体远，不会被自己的碰撞箱挡住），不行再试最近那格
+            self.tt_cands = [(int(c[0]), fy, int(c[1])) for c in reversed(back)]
+            if not self.tt_cands:                       # 还没走过任何格 → 退回归几何算法
+                self.tt_cands = [(cx - ux, fy, cz - uz)]
+            self.tt_i = 0
+            self.tt_yaw0 = yaw
+            self.tt_tries, self.tt_break = 0, 0
+            self.tt_aim_i = 0
+            self._tt_pick_cand(px, pz)
+
+        # ---------- A · 拆台（合成完的收尾；auto_phase 用 tbl_stage=BREAK 叫进来） ----------
+        if self.tbl_stage == "BREAK":
+            t = self.tt_table
+            if t is None:
+                cx, cz = int(math.floor(px)), int(math.floor(pz))
+                ux, uz = self.tun_hdir or (0, 1)
+                t = (cx - ux, int(math.floor(py)), cz - uz)
+                self.tt_table = t
+            # [我] 2026-12-03：判据是「捡到」—— 背包里的台子涨回来才算拆完。
+            if inv.get("crafting_table", 0) >= max(1, self.tt_before):
+                print(f"[TABLE2] step={self.step} 身后台子已拆并捡回（{self.tt_break} 步）"
+                      f"→ 转回掘进方向", flush=True)
+                self.tbl_stage = None
+                self.tt_stage = "RESTORE"
+                return list(NOOP)
+            if cur == tuple(t) and name == "crafting_table":
+                self.tt_break += 1
+                if self.tt_break > TBL_BREAK_MAX:
+                    print(f"[TABLE2] step={self.step} 身后台子打不破（{self.tt_break} 步）"
+                          f"→ 清标记走人", flush=True)
+                    self.tt_stage = "RESTORE"
+                    return list(NOOP)
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            # 准心还没落到台子上 → 按坐标瞄，并在 ±1 档里轮着微调
+            # （15° 一档的量化会让准心偏到邻格：world-full9 步 3683 就是这么「一直没捡回」）
+            # 已经打过一段（说明台子被打掉了、只剩掉落物）→ 走到掉落点去捡：
+            # 掉落物必须在 1 格内才自动入包（world-jqc5s38v 就卡在 2 格外干等）。
+            if self.tt_break > 0:
+                d = math.hypot(t[0] + 0.5 - px, t[2] + 0.5 - pz)
+                if d > 1.0:
+                    act = self._walk_to_xz(observation, t[0] + 0.5, t[2] + 0.5, tol=0.6)
+                    if act is not None:
+                        return act
+            yb, pb = EnvPerception.aim_at(observation, *t)
+            offs = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, -1)]
+            _ai = getattr(self, "tt_aim_i", 0)
+            dy, dp = offs[_ai % len(offs)]
+            self.tt_aim_i = (_ai + 1) % len(offs)
+            yb2 = max(-12, min(12, (yb or 0) + dy))
+            pb2 = max(0, min(24, (pb if pb is not None else 12) + dp))
+            if (yb2, pb2) != (0, 12):
+                return [0, 0, 0, pb2, 12 + yb2, 0, 0, 0]
+            self.tt_break += 1
+            if self.tt_break > TBL_BREAK_MAX * 2:
+                print(f"[TABLE2] step={self.step} 一直没捡回台子（准心={name}{cur}）"
+                      f"→ 先回掘进", flush=True)
+                self.tbl_stage = None
+                self.tt_stage = "RESTORE"
+                return list(NOOP)
+            return list(NOOP)
+
+        # ---------- 1 · FACE：转身朝身后那一格 ----------
+        if self.tt_stage == "FACE":
+            bx, _, bz = self.tt_cell
+            want = math.degrees(math.atan2(-(bx + 0.5 - px), (bz + 0.5 - pz))) % 360
+            dyaw = (want - yaw + 540) % 360 - 180
+            if abs(dyaw) > 7:
+                return self.turn(max(-12, min(12, int(round(dyaw / 15)))))
+            self.tt_stage = "AIM"
+            return list(NOOP)
+
+        # ---------- 2 · AIM：瞄「身后地板格的顶面中心」（60° 档正好落在那一格） ----------
+        if self.tt_stage == "AIM":
+            fx, fy, fz = self.tt_cell
+            yb, pb = EnvPerception.aim_at_point(observation, fx + 0.5, fy + 1.0, fz + 0.5)
+            if yb != 0 or pb != 12:
+                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+            ok = (cur == self.tt_cell and name not in NO_HIT
+                  and name not in ("lava", "water"))
+            if not ok:
+                self.tt_tries += 1
+                if self.tt_tries > 8:
+                    print(f"[TABLE2] step={self.step} 瞄不到这一格的地板 {self.tt_cell}"
+                          f"（准心={name}{cur}）→ 换下一格", flush=True)
+                    self._tt_next_cand(px, pz)
+                    return list(NOOP)
+                return list(NOOP)
+            self.tt_stage = "PLACE"
+            return list(NOOP)
+
+        # ---------- 3 · PLACE ----------
+        if self.tt_stage == "PLACE":
+            slot = self.slot_of(observation, "crafting_table")
+            if slot is None:
+                print(f"[TABLE2] step={self.step} 背包里没有工作台 → 回掘进", flush=True)
+                self._tt_fail("背包没台子")
+                return list(NOOP)
+            self.tt_before = inv.get("crafting_table", 0)
+            self.tt_stage = "VERIFY"
+            print(f"[TABLE2] step={self.step} 已对准身后地板 → 放置工作台"
+                  f"（落点 {self.tt_table}）", flush=True)
+            return [0, 0, 0, 12, 12, 6, 0, int(slot)]
+
+        # ---------- 4 · VERIFY：成功判据 = 背包里的台子少了 1 张 ----------
+        if self.tt_stage == "VERIFY":
+            if inv.get("crafting_table", 0) < self.tt_before:
+                self.placed_table = True
+                self.need_teardown = True
+                self.table_pos = tuple(self.tt_table)
+                self.tbl_stage, self.tbl_a = None, None
+                self.tt_stage = None
+                self.phase = "CRAFT"
+                print(f"[TABLE2] step={self.step} 身后台子已落地 {self.tt_table}"
+                      f"→ 交给合成，合完拆", flush=True)
+                return list(NOOP)
+            self.tt_tries += 1
+            if self.tt_tries > 3:
+                print(f"[TABLE2] step={self.step} 放置没生效（台子还在背包，"
+                      f"这一格多半有掉落物）→ 换下一格", flush=True)
+                self._tt_next_cand(px, pz)
+                return list(NOOP)
+            self.tt_stage = "AIM"
+            return list(NOOP)
+
+        # ---------- 5 · RESTORE：转回掘进方向，交回矿道 ----------
+        if self.tt_stage == "RESTORE":
+            act = self._tun_face(observation, self._tun_yaw_of(self.tun_hdir), 0.0)
+            if act is not None:
+                return act
+            self.placed_table = False
+            self.need_teardown = False
+            self.tbl_stage, self.tbl_a, self.tbl_home = None, None, None
+            self.tbl_home_yaw = None
+            self.tt_stage, self.tt_cell, self.tt_yaw0 = None, None, None
+            self.tt_cands, self.tt_i = None, 0
+            self.tt_tries, self.tt_break = 0, 0
+            self.phase = "TUNNEL"
+            print(f"[TABLE2] step={self.step} 事务完成 → 转回矿道继续挖", flush=True)
+            return list(NOOP)
+
+        # 意外状态：清干净回矿道，绝不死循环
+        print(f"[TABLE2] step={self.step} 未知子状态 {self.tt_stage} → 退出事务", flush=True)
+        self._tt_fail("未知状态")
+        return list(NOOP)
+
+    def _tt_pick_cand(self, px, pz):
+        """选当前候选落点，进入 FACE。"""
+        cell = self.tt_cands[self.tt_i]
+        self.tt_cell = cell
+        self.tt_table = (cell[0], cell[1] + 1, cell[2])
+        self.tt_tries = 0
+        self.tt_stage = "FACE"
+        print(f"[TABLE2] step={self.step} 矿道补合成：候选 {self.tt_i + 1}/"
+              f"{len(self.tt_cands)} → 台子放 {self.tt_table}（地板 {cell}）"
+              f"原位=({px:.2f},{pz:.2f})", flush=True)
+
+    def _tt_next_cand(self, px, pz):
+        """当前候选放不下 → 换下一格；都试完就放弃这次事务。"""
+        self.tt_i += 1
+        if self.tt_i >= len(self.tt_cands):
+            self._tt_fail("身后几格都放不下台子")
+            return
+        print(f"[TABLE2] step={self.step} 这一格放不下 → 换更后面一格", flush=True)
+        self._tt_pick_cand(px, pz)
+
+    def _tt_fail(self, why):
+        """矿道模式事务失败：记一次、必要时永久关掉放台子，然后回矿道。"""
+        self.tbl_fail += 1
+        print(f"[TABLE2] step={self.step} 事务失败（{why}，累计 {self.tbl_fail} 次）"
+              f"→ 回矿道", flush=True)
+        if self.tbl_fail >= 3:
+            self.table_gave_up = True
+            print(f"[TABLE2] step={self.step} 矿道里连续 {self.tbl_fail} 次放不下台子"
+                  f"→ 本局不再放工作台", flush=True)
+        self.tt_stage, self.tt_cell, self.tt_table = None, None, None
+        self.tt_cands, self.tt_i = None, 0
+        self.tt_yaw0 = None
+        self.tt_tries, self.tt_break = 0, 0
+        self.tbl_stage, self.tbl_a, self.tbl_home = None, None, None
+        self.tbl_home_yaw = None
+        self.placed_table = False
+        self.need_teardown = False
+        self.phase = "TUNNEL"
+
     def table_task(self, observation):
         hit = observation.get("crosshair_hit") or {}
         name = hit.get("block_name")
@@ -8772,6 +9234,11 @@ class Agent:
         px, py, pz = observation["position"]
         yaw = observation["orientation"]["yaw"]
         inv = self.inv_counts(observation)
+
+        # 【矿道模式】[我] 2026-12-03 批准：水平矿道是 1 格宽，PAIR 那套「台子放旁边一格」
+        # 在这里必然失败（旁边是墙）。矿道里的所有台子事务（放 / 拆）都走「放身后那一格」。
+        if self.tun_v2_stage is not None:
+            return self._table_tunnel(observation)
 
         # ---------- 初始化：确定 a / b 两格 ----------
         if self.tbl_stage in (None, "ALIGN") and self.tbl_a is None:
@@ -8987,7 +9454,15 @@ class Agent:
             yb, pb = EnvPerception.aim_at(observation, *tgt)
             if yb != 0 or pb != 12:
                 return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
-            if name == "crafting_table":
+            # [我] 2026-12-03：**判据改成「捡到」** —— 背包里的工作台数量涨回来才算拆完。
+            # 原来「准心不在台子上」就直接判已拆，world-full8 里就这样 0 步判拆、
+            # 台子还立在世界里、背包是 0 张 → 后面合铁镐连发 8 次全废。
+            if inv.get("crafting_table", 0) >= max(1, self.tables_before):
+                print(f"[TABLE] step={self.step} 工作台已拆并捡回（{self.tbl_break} 步，"
+                      f"背包 {inv.get('crafting_table', 0)} 张）→ 复位", flush=True)
+                self.tbl_stage = "RESTORE"
+                return list(NOOP)
+            if cur == tuple(tgt) and name == "crafting_table":
                 self.tbl_break += 1
                 if self.tbl_break > TBL_BREAK_MAX:
                     # [我] 2026-11-18：工作台必须回收 —— 真的打不破时，
@@ -9001,8 +9476,23 @@ class Agent:
                     self.phase = "PAIR"
                     return list(NOOP)
                 return [0, 0, 0, 12, 12, 3, 0, 0]
-            print(f"[TABLE] step={self.step} 工作台已拆（{self.tbl_break} 步）→ 复位", flush=True)
-            self.tbl_stage = "RESTORE"
+            # 准心还没落到台子上（或掉在地上没捡到）→ 继续瞄/等捡，不许判「已拆」
+            self.tbl_break += 1
+            if self.tbl_break > TBL_BREAK_MAX * 2:
+                print(f"[TABLE] step={self.step} 一直没捡回工作台（准心={name}{cur} "
+                      f"期望={tgt}）→ 放弃拆卸，清掉「有台子」标记", flush=True)
+                self.placed_table = False
+                self.tbl_stage, self.tbl_a = None, None
+                self.need_teardown = False
+                self.phase = "PAIR"
+                return list(NOOP)
+            # 台子被打掉了但还没入包 → 走到掉落点去捡（掉落物要 1 格内才自动入包）
+            if self.tbl_break > 0:
+                d = math.hypot(tgt[0] + 0.5 - px, tgt[2] + 0.5 - pz)
+                if d > 1.0:
+                    act = self._walk_to_xz(observation, tgt[0] + 0.5, tgt[2] + 0.5, tol=0.6)
+                    if act is not None:
+                        return act
             return list(NOOP)
 
         # ---------- ⑦ RESTORE：先转回原朝向，再走回原位 ----------

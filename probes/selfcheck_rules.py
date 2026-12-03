@@ -70,7 +70,9 @@ def main():
     ok = True
     # 参数一律从被测模块里取，避免以后改参数又把这套用例带崩
     WANT = mod.STONE_PICKS_WANTED
-    STICKS = mod.STICKS_WANTED
+    # [我] 2026-12-03 起代码里不再有「木棍备到 N 根」的库存目标（按需才合），
+    # 这里只是给用例准备一个「木棍够用」的值。
+    STICKS = 20
 
     # ---------- 1 · 石镐累计口径 ----------
     ag = fresh()

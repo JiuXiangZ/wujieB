@@ -149,7 +149,13 @@ class World:
                     n = [0, 0, 0]
                     n[ax] = -1 if d[ax] > 0 else 1
                     tgt2 = (tgt[0] + n[0], tgt[1] + n[1], tgt[2] + n[2])
-                    if not self.solid(*tgt2):
+                    # 真机会拒绝「目标格被玩家自己占着」（熔炉/工作台都有碰撞箱），
+                    # 自检台必须一起模拟，否则真机上的失败会被误判成通过。
+                    cx, cy, cz = (int(math.floor(self.pos[0])),
+                                  int(math.floor(self.pos[1])),
+                                  int(math.floor(self.pos[2])))
+                    body = {(cx, cy, cz), (cx, cy + 1, cz)}
+                    if not self.solid(*tgt2) and tgt2 not in body:
                         self.named[tgt2] = nm
                         self.inv[nm] -= 1
                         self.placed.append(tgt2)
@@ -233,9 +239,11 @@ if __name__ == "__main__":
     print("=== C · 背面/左/右/天花板都瞄不到（新流程会先走进矿格，仍可放）===")
     results.append(run_case("C", World(base_inv, z=3.5, end_open=True)))
 
-    print("=== D · 一格深的井里（新流程先进矿格捡，再退出来放 → 仍放矿格）===")
+    print("=== D · 一格深的井里、人就在矿格里且退不出去 → 改放「面前挖开那一格」===")
+    # [我] 2026-12-03：真机里熔炉有碰撞箱，放不进自己站的那格；退不出去时
+    # 走 CAP_LOW（面前挖一格 → 把熔炉放进去），落点是 z=6 那一格，不是矿格本身。
     pit_world = World(base_inv, z=5.5, pit={(0, 51, 5), (0, 52, 5)})
-    results.append(run_case("D", pit_world))
+    results.append(run_case("D", pit_world, expected=(0, 52, 6)))
 
     print(f"\n合计：{sum(1 for r in results if r)}/{len(results)} 通过")
     sys.exit(0 if all(results) else 1)

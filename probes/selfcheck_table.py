@@ -198,6 +198,7 @@ def new_agent():
     ag = mod.Agent()
     ag.configure({"agent": {"max_asks": 0, "max_calls": 0}})
     ag.reset({"goal": ["iron_pickaxe"]})
+    ag.tree_v3 = None                  # 自检只测井里那套台子事务，树阶段摘掉
     return ag
 
 

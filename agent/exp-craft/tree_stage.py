@@ -51,6 +51,9 @@ SNAP_EMPTY_2 = 60.0         # 连续两次全空
 FRESH_STEPS = 200           # 信息保质期
 FACT_RANGE = 8.0            # 精度红线：8 格内才算事实
 CALL_BUDGET = 250           # 调用预算
+STEP_CAP = 2500             # 步数上限（[我] 2026-12-03 定）：从开局算到这么多步还没把
+                            # 原木攒齐 → 立即收手、交回老链路。以前只有调用一条闸，
+                            # 161 局那种「183 次调用赖到 6000 步、一个目标都没完成」就是这么来的。
 ASK_PER_TREE = 12           # 每棵树询问上限（现在只作参考值，硬上限见下）
 ASK_PER_TREE_HARD = 40      # 每棵树询问的**硬**上限（[我] 2026-12-02：24 太紧 → 40，净前进量为主）
 APPROACH_MIN = 2.0          # 一次询问之间"朝树方位"至少要净前进几格（[我] 2026-12-02 定）
@@ -690,6 +693,13 @@ class TreeStage:
         if logs >= NEED_LOGS:
             self.finished = True
             self.say(f"原木 {logs}/{NEED_LOGS} 已够 → 树阶段结束")
+            return None
+
+        # ①b 步数到顶（[我] 2026-12-03 定）→ 收手交回老链路
+        if self.step_no >= STEP_CAP:
+            self.finished = True
+            self.say(f"到 {STEP_CAP} 步只拿到原木 {logs}/{NEED_LOGS} → 树阶段收手，"
+                     f"交回后续流程（让老链路兜底）")
             return None
 
         pos = self._pos(observation)
