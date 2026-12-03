@@ -1,0 +1,32 @@
+[
+  {
+    "id": "full-iron-45",
+    "label": "空背包全流程：砍树(6原木)→木棍→石镐+熔炉→PAIR下挖→矿→熔炉→熔锭→火把→铁镐 · seed 45（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 45,
+    "max_steps": 24000,
+    "goals": ["iron_pickaxe"],
+    "objective_labels": ["合成出铁镐（全流程终点）"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 45,
+    "mode": "tutorial"
+  },
+  {
+    "id": "full-iron-46",
+    "label": "空背包全流程：砍树(6原木)→木棍→石镐+熔炉→PAIR下挖→矿→熔炉→熔锭→火把→铁镐 · seed 46（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 46,
+    "max_steps": 24000,
+    "goals": ["iron_pickaxe"],
+    "objective_labels": ["合成出铁镐（全流程终点）"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 46,
+    "mode": "tutorial"
+  }
+]

@@ -5,7 +5,7 @@
     "api_key": ""
   },
   "agent": {
-    "max_output_tokens": 2048,
+    "max_output_tokens": 8192,
     "max_asks": 200,
     "max_calls": 300
   }

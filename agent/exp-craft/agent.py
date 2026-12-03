@@ -4192,13 +4192,32 @@ class Agent:
         print(f"[TREE] 阶段机切到 {name}（目标格 {self.target}）", flush=True)
 
     def _ask_snapshot(self, prompt, image):
-        """T12：树阶段的快照调用（计入全局调用次数；失败就当没看见，沿用旧图）。"""
+        """T12：树阶段的快照调用（计入全局调用次数；失败就当没看见，沿用旧图）。
+
+        [我] 2026-12-03 批准：**每次都把服务端用量打进日志**，供研究"感知这一问
+        到底需要多少思考"。只打印，不参与任何判断。
+        """
         self.calls += 1
         try:
-            return self.client.chat(prompt, images=[image] if image else ())
+            text = self.client.chat(prompt, images=[image] if image else ())
         except Exception as exc:
             print(f"[TREE] step={self.step} 快照调用失败 {type(exc).__name__}: {exc}", flush=True)
+            self._log_usage("失败")
             return ""
+        self._log_usage("成功")
+        return text
+
+    def _log_usage(self, tag):
+        """把上一次模型调用的用量拆开打出来：提示词 / 产出 / 其中思考 / 结束原因。"""
+        resp = getattr(self.client, "last_response", None) or {}
+        usage = resp.get("usage") or {}
+        details = usage.get("completion_tokens_details") or {}
+        print(f"[TREE] step={self.step} 用量[{tag}] "
+              f"提示词={usage.get('prompt_tokens', '-')} "
+              f"产出={usage.get('completion_tokens', '-')} "
+              f"其中思考={details.get('reasoning_tokens', '-')} "
+              f"合计={usage.get('total_tokens', '-')} "
+              f"结束原因={resp.get('finish_reason', '-')}", flush=True)
 
     def beam_bins(self, observation):
         """由「上一次模型回答的绝对方位」算出要转几格（正=右转）。
@@ -5149,12 +5168,20 @@ class Agent:
             return None
         return self.aim(yb, pb)
 
-    def _tun_center_move(self, observation, cx, cz):
+    def _tun_center_move(self, observation, cx, cz, lateral_only=False):
         """朝目标列中心挪；已居中返回 None。cx/cz 是目标列中心坐标。
 
         [我] 2026-12-03 批准：要修的轴**跟朝向平行**时必须前后挪，不能横移 ——
         横移永远是"左右"，改不了朝向前后那个轴，于是每步原地晃 0.06 格、永不收敛
         （world-yg75y6sn 步 4613~24000：动作 [0,1]/[0,2] 交替 1.9 万步）。
+
+        [我] 2026-12-03 批准（`lateral_only`，只给矿道前进前那一次传 True）：
+        矿道里"前后"是「前进」阶段自己的事，居中只管**横轴**（垂直掘进方向那条轴）。
+        依据 world-0y2vfb1l（seed 46）步 23980~23999：人 (163.30, 51, 60.227)、yaw=−270
+        （正对 −X）、格中心 z=60.5 → 横轴差 0.273；身体半宽 0.30，探进 z=59 那格 0.073
+        格，被那格石壁挡住。旧居中把目标设成「下一格中心」，前后差 0.8 永远超门槛 →
+        12 拍全用来撞前墙（准心平视早已打到 4.30 米外的 (158,52,60)，前方两格都是空的），
+        横轴 0.273 一次都没修 → 卡死 9700 步。
         """
         px, _, pz = observation["position"]
         yaw = math.radians(observation["orientation"]["yaw"])
@@ -5168,6 +5195,8 @@ class Agent:
             # 0.1200000000000001 > 0.12，会把"已经居中"误判成"还要挪"→ 原地抖。
             if abs(gap) > 0.12 + 1e-9:
                 if axis == faxis:
+                    if lateral_only:
+                        continue        # 前后轴交给「前进」阶段，这里只修横轴
                     return self.pair_forward(observation, gap, axis)
                 return self.pair_strafe(observation, axis, gap)
         return None
@@ -5477,7 +5506,8 @@ class Agent:
             if act is not None:
                 return act
             tgt = self.tun_target or (int(math.floor(px)), int(math.floor(pz)))
-            move = self._tun_center_move(observation, tgt[0] + 0.5, tgt[1] + 0.5)
+            move = self._tun_center_move(observation, tgt[0] + 0.5, tgt[1] + 0.5,
+                                         lateral_only=True)
             if move is not None and self.tun_center_try < 12:
                 self.tun_center_try += 1
                 return move
@@ -7960,6 +7990,33 @@ class Agent:
             self.site_stage = "FEET"
             return list(NOOP)
 
+        # ---------- ⑤' 先降一层：邻列地板低一格时，挖自己脚下、落下 1 格再站回交界（[我] 2026-12-03 定）----------
+        if self.site_stage == "STEPDOWN":
+            _tgt = getattr(self, "site_stepdown", None)
+            if _tgt is None:
+                self.site_stage = "CENTER"
+                return list(NOOP)
+            yb, pb = EnvPerception.aim_at(observation, *_tgt)
+            if yb != 0 or pb != 12:
+                return self.aim(yb, pb)
+            if cur == tuple(_tgt) and name not in NO_HIT:
+                return [0, 0, 0, 12, 12, 3, 0, 0]
+            # 脚下那块没了 → 等它落地（y 掉 ≥0.8 格），然后回 CENTER 重新站两格交界
+            if getattr(self, "site_stepdown_y", None) is None:
+                self.site_stepdown_y = float(observation["position"][1])
+            _wait = getattr(self, "site_stepdown_wait", 0) + 1
+            self.site_stepdown_wait = _wait
+            _dropped = float(observation["position"][1]) < float(self.site_stepdown_y) - 0.8
+            if _dropped or _wait > 60:
+                print(f"[PAIR] step={self.step} SITE 已降一层"
+                      f"（{'已落下 1 格' if _dropped else '等满 %d 拍没落下' % _wait}）"
+                      f"→ 回 SITE 重新站两格交界", flush=True)
+                self.site_stepdown, self.site_stepdown_y, self.site_stepdown_wait = None, None, 0
+                self.site_rounds, self.site_k, self.site_clears = 0, 0, 0
+                self.site_stage = "CENTER"
+                return list(NOOP)
+            return list(NOOP)
+
         # ---------- ⑥ 读「脚层 + 地板」：瞄地板中心，一次拿两个结论 ----------
         if self.site_stage == "FEET":
             yb, pb = EnvPerception.aim_at(observation, *self.site_floor)
@@ -7983,6 +8040,29 @@ class Agent:
                 print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层空 + 地板实心 "
                       f"{name}{self.site_floor} → 这个方向可以", flush=True)
                 self.site_choose(cx, cz)
+                return list(NOOP)
+            # [我] 2026-12-03 批准：**邻列地板低一格也收** —— 站方块边缘、确认外面只低一格，
+            #   先挖掉自己脚下那两格，人落到低一层，再站回两格交界，落差就抹平了。
+            #   依据 world-l3qprd0v：站在 (123.51,57.00,166.52)，期望地板 (123,56,167)，
+            #   实读 stone(123,55,168)（低一层、远一格）→ 判"没地板"，四个方向全舍弃，
+            #   而这一分支的兜底一直没写（日志「兜底待补」880 次），原地重测到步数耗尽。
+            if (cur is not None and name not in NO_HIT
+                    and "water" not in str(name) and "lava" not in str(name)
+                    and abs(int(cur[0]) - int(self.site_floor[0])) <= 1
+                    and abs(int(cur[2]) - int(self.site_floor[2])) <= 1
+                    and int(cur[1]) == int(self.site_floor[1]) - 1):
+                # [我] 2026-12-03 定：**只挖自己脚下那一格，落下 1 格，再站到两格之间**
+                #   （不是在两层不同的地方直接挖两格 —— 那样井就歪了）。
+                _p = observation["position"]
+                self.site_stepdown = (int(math.floor(float(_p[0]))),
+                                      int(self.site_floor[1]),
+                                      int(math.floor(float(_p[2]))))
+                self.site_stepdown_y = float(_p[1])
+                self.site_stepdown_wait = 0
+                self.site_stage = "STEPDOWN"
+                print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层空 + 地板低一格 "
+                      f"{name}{cur}（期望 {self.site_floor}）→ 先挖自己脚下 "
+                      f"{self.site_stepdown}，落到低一层再站回交界", flush=True)
                 return list(NOOP)
             print(f"[PAIR] step={self.step} SITE {self.site_dir} 脚层/地板都没打到实心"
                   f"（准心={cur} {name}）→ 下方没地板，舍弃该方向", flush=True)
@@ -9597,6 +9677,22 @@ class Agent:
 
         # ---------- ⑥ BREAK：把工作台打掉（不拆会堵死下挖） ----------
         if self.tbl_stage == "BREAK":
+            # [我] 2026-12-03 批准：这条老路径也加**步数硬预算**（和 TABLE2 一样 240 步）。
+            #   依据 world-4sx05lne（seed46e）：步 1743 进拆台，一直「够近却吸不到」，
+            #   到步 2242 才放弃 —— 白等 499 拍，占整局五分之一。
+            _b0 = getattr(self, "tbl_brk_step", None)
+            if _b0 is None:
+                self.tbl_brk_step, _b0 = self.step, self.step
+                self.tbl_wait = 0
+            if self.step - _b0 > TBL_BREAK_BUDGET:
+                print(f"[TABLE] step={self.step} 拆台超时（{self.step - _b0} 步没捡回台子，"
+                      f"准心={name}{cur}）→ 收手，清掉「有台子」标记", flush=True)
+                self.placed_table = False
+                self.tbl_stage, self.tbl_a = None, None
+                self.need_teardown = False
+                self.tbl_brk_step = None
+                self.phase = "PAIR"
+                return list(NOOP)
             # 目标格必须沿用「放置时」记下的 b —— 拆的时候人已经站在 a 格中心，
             # 用 round(px) 重新推导会得到隔壁一格（实测把 b 从 -7 推成了 -6）。
             if self.tbl_b is None or self.tbl_axis is None:
@@ -9623,6 +9719,7 @@ class Agent:
                 print(f"[TABLE] step={self.step} 工作台已拆并捡回（{self.tbl_break} 步，"
                       f"背包 {inv.get('crafting_table', 0)} 张）→ 复位", flush=True)
                 self.tbl_stage = "RESTORE"
+                self.tbl_brk_step = None
                 return list(NOOP)
             if cur == tuple(tgt) and name == "crafting_table":
                 self.tbl_break += 1
@@ -9635,6 +9732,7 @@ class Agent:
                     self.placed_table = False
                     self.tbl_stage, self.tbl_a = None, None
                     self.need_teardown = False
+                    self.tbl_brk_step = None
                     self.phase = "PAIR"
                     return list(NOOP)
                 return [0, 0, 0, 12, 12, 3, 0, 0]
@@ -9646,15 +9744,30 @@ class Agent:
                 self.placed_table = False
                 self.tbl_stage, self.tbl_a = None, None
                 self.need_teardown = False
+                self.tbl_brk_step = None
                 self.phase = "PAIR"
                 return list(NOOP)
             # 台子被打掉了但还没入包 → 走到掉落点去捡（掉落物要 1 格内才自动入包）
             if self.tbl_break > 0:
                 d = math.hypot(tgt[0] + 0.5 - px, tgt[2] + 0.5 - pz)
-                if d > 1.0:
+                # [我] 2026-12-03 批准：门槛 1.0 → TBL_PICK_TOL(0.5)。
+                #   依据 world-4sx05lne：人站 0.86 格，被判"够近不用走过去"，
+                #   结果 499 拍一次都没吸到（实际要更近才捡得起来）。
+                if d > TBL_PICK_TOL:
                     act = self._walk_to_xz(observation, tgt[0] + 0.5, tgt[2] + 0.5, tol=0.6)
                     if act is not None:
                         return act
+                # 已经够近却还是没吸到 → 站 TBL_PICK_WAIT 拍后前后挪一下再等（照 TABLE2 的做法）
+                self.tbl_wait = getattr(self, "tbl_wait", 0) + 1
+                if self.tbl_wait > TBL_PICK_WAIT:
+                    self.tbl_wait = 0
+                    _back = getattr(self, "tbl_nudge_back", True)
+                    self.tbl_nudge_back = not _back
+                    print(f"[TABLE] step={self.step} 站在 {d:.2f} 格等 {TBL_PICK_WAIT} 拍没吸到"
+                          f" → {'后退' if _back else '前进'}挪一下再等", flush=True)
+                    act = list(NOOP)
+                    act[0] = 2 if _back else 1
+                    return act
             return list(NOOP)
 
         # ---------- ⑦ RESTORE：先转回原朝向，再走回原位 ----------

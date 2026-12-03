@@ -1,0 +1,17 @@
+[
+  {
+    "id": "tree-46",
+    "label": "树阶段专项：seed 46、6000 步、目标只到木镐（砍树链路单测）",
+    "task_id": "open-ended",
+    "world_seed": 46,
+    "max_steps": 6000,
+    "goals": ["log", "planks", "stick", "crafting_table", "wooden_pickaxe"],
+    "objective_labels": ["原木", "木板", "木棍", "工作台", "木镐"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 46,
+    "mode": "tutorial"
+  }
+]
