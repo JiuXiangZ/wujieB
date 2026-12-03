@@ -27,8 +27,10 @@ $ErrorActionPreference = 'Continue'
 $root = 'E:\Competition\AI edgeless cup\B'
 $envFile = Join-Path $root '.env'
 if (-not (Test-Path $envFile)) { Write-Output "ERROR: missing .env"; exit 1 }
-$key = ((Get-Content $envFile | Where-Object { $_ -like 'DS_API_KEY=*' }) -split '=', 2)[1]
-if (-not $key) { Write-Output "ERROR: DS_API_KEY not found in .env"; exit 1 }
+# 2026-12-04: 模型通道从个人 DeepSeek 切到官方赛事额度（api.uestcai.top / deepseek-flash）。
+# 官方 key 存在 .env 的 UESTC_KEY；想切回个人 key 就把下面这个行首改成 DS_API_KEY=*。
+$key = ((Get-Content $envFile | Where-Object { $_ -like 'UESTC_KEY=*' }) -split '=', 2)[1]
+if (-not $key) { Write-Output "ERROR: UESTC_KEY not found in .env"; exit 1 }
 $key = $key.Trim()
 
 # ---------- 1. proxy ----------
@@ -78,8 +80,8 @@ $dockerArgs = @(
   '-e', "HTTP_PROXY=http://${ProxyIp}:${ProxyPort}",
   '-e', 'NO_PROXY=127.0.0.1,localhost,0.0.0.0',
   '-e', "UESTC_MODEL_API_KEY=$key",
-  '-e', 'UESTC_MODEL_NAME=deepseek-chat',
-  '-e', 'UESTC_MODEL_API_URL=https://api.deepseek.com/v1/chat/completions',
+  '-e', 'UESTC_MODEL_NAME=deepseek-flash',
+  '-e', 'UESTC_MODEL_API_URL=https://api.uestcai.top/v1/chat/completions',
   '--entrypoint', 'xvfb-run', $Image, '-a', 'python3', '-u',
   '/workspace/wujie-world-starter/practice.py',
   '--package', "/workspace/$Package",

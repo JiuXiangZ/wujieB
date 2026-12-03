@@ -194,6 +194,12 @@ PICK_RANK = {"wooden_pickaxe": 1, "stone_pickaxe": 2, "iron_pickaxe": 3}
 # （石头 1.5 硬度实测 17~22 步就破，对得上「1 步 = 1 tick」）。
 # 原来只给 80 步 —— 只比理论值多 5 步，实战必失败（world-pumz57ix 步 447 实测）。
 TBL_BREAK_MAX = 240
+# [我] 2026-12-03 批准：拆台段是「捡回背包」才算完，这一段必须有**步数硬预算**——
+# 以前整段能在原地转到步数耗光（world-j7gl7mob 步 2770~24000 只转头，2.1 万步零日志）。
+TBL_BREAK_BUDGET = 240   # 从进入拆台那一步算起，超这么多步没捡回 → 收手回掘进
+TBL_BREAK_AIM_MAX = 60   # 连续这么多次「瞄不到/走不到」→ 收手
+TBL_PICK_TOL = 0.5       # 走到离「台子那一格中心」这么近才算到位（原来是 1.0）
+TBL_PICK_WAIT = 10       # 到位后原地站这么多拍等掉落物自动入包
 # 前进卡住自愈（[我] 2026-11-18 方案 A）：连续几步没挪动 → 破坏前方头格/脚格 → 查地板
 TUN_ADV_STUCK = 3        # 连续几步位置不变就判定「被挡住」
 # [我] 2026-11-18 口径：**只在这种情况下例外** —— 最后一块矿是「地板矿」（在地板层/
@@ -5144,13 +5150,25 @@ class Agent:
         return self.aim(yb, pb)
 
     def _tun_center_move(self, observation, cx, cz):
-        """朝目标列中心挪；已居中返回 None。cx/cz 是目标列中心坐标。"""
+        """朝目标列中心挪；已居中返回 None。cx/cz 是目标列中心坐标。
+
+        [我] 2026-12-03 批准：要修的轴**跟朝向平行**时必须前后挪，不能横移 ——
+        横移永远是"左右"，改不了朝向前后那个轴，于是每步原地晃 0.06 格、永不收敛
+        （world-yg75y6sn 步 4613~24000：动作 [0,1]/[0,2] 交替 1.9 万步）。
+        """
         px, _, pz = observation["position"]
+        yaw = math.radians(observation["orientation"]["yaw"])
+        fx, fz = -math.sin(yaw), math.cos(yaw)
+        faxis = 0 if abs(fx) >= abs(fz) else 1
         for axis, target, cur in ((0, cx, px), (1, cz, pz)):
             if target is None:
                 continue
             gap = cur - target
-            if abs(gap) > 0.12:
+            # 门槛带一点容差：301.65−301.50 / −18.62−(−18.50) 这类数在浮点里是
+            # 0.1200000000000001 > 0.12，会把"已经居中"误判成"还要挪"→ 原地抖。
+            if abs(gap) > 0.12 + 1e-9:
+                if axis == faxis:
+                    return self.pair_forward(observation, gap, axis)
                 return self.pair_strafe(observation, axis, gap)
         return None
 
@@ -5159,6 +5177,13 @@ class Agent:
     # 只有攒够「把剩下的一次合完」才退出矿道去放台子，避免每 3 块就拆装一次工作台。
     def tun_craft_due(self, observation):
         if self.tun_craft_off:
+            return False
+        # [我] 2026-12-03 批准：插队补合成必须**先真的挖出去过一格**。
+        # 刚交接、tun_path 还是空的时候，身后全是没挖开的岩层，台子没有落点
+        # （world-yg75y6sn 步 2238：圆石刚好攒到 7，进矿道 4 步就插队 →
+        #  候选只有"按朝向猜的身后一格"→ 瞄不到 → 连试 3 次把补合成永久关掉）。
+        # 路线为空 → 这次不补，继续挖；等身后有走过的格再说。
+        if not (self.tun_path or []):
             return False
         inv = self.inv_counts(observation)
         cob = int(inv.get("cobblestone", 0) or 0)
@@ -5801,6 +5826,79 @@ class Agent:
             return [(back, "back"), (vert, "floor")]
         return [(left, "left"), (right, "right"), (back, "back"), (vert, "floor")]
 
+    def _vein_open_xz(self, observation):
+        """已知空的列：走过的矿道格（tun_path）+ 人自己占的那列。"""
+        s = {tuple(c) for c in (self.tun_path or [])}
+        px, pz = observation["position"][0], observation["position"][2]
+        s.add((int(math.floor(px)), int(math.floor(pz))))
+        return s
+
+    def _vein_ray_first(self, observation, sx, sz, th, t):
+        """从站位 (sx, sz) 按俯仰 th（度）发射线，**先进入谁**：
+
+        先进入矿格 t → True；先撞到「已知不是空」的格子 → False（被挡住）。
+        纯几何（0.05 格步长），不发任何动作 —— 这就是"算出来"而不是"试出来"。
+        """
+        py = observation["position"][1]
+        y0 = int(math.floor(py))
+        eye = (sx, y0 + EYE_H, sz)
+        dx = (t[0] + 0.5) - sx
+        dz = (t[2] + 0.5) - sz
+        horiz = math.hypot(dx, dz)
+        if horiz < 1e-6:
+            return False
+        c = math.cos(math.radians(th))
+        sn = math.sin(math.radians(th))
+        d = (dx / horiz * c, -sn, dz / horiz * c)
+        open_xz = self._vein_open_xz(observation)
+        open3 = {tuple(c0) for c0 in self.vein_open}
+        tgt = (int(t[0]), int(t[1]), int(t[2]))
+        step = 0.05
+        tt = step
+        while tt <= 12.0:
+            cell = (int(math.floor(eye[0] + d[0] * tt)),
+                    int(math.floor(eye[1] + d[1] * tt)),
+                    int(math.floor(eye[2] + d[2] * tt)))
+            if cell == tgt:
+                return True
+            if cell not in open3 and not ((cell[0], cell[2]) in open_xz
+                                          and cell[1] in (y0, y0 + 1)):
+                return False
+            tt += step
+        return False
+
+    def _vein_pick_stand(self, observation, t):
+        """[我] 2026-12-03 批准：选档位不能只看「距离落在 1~4 格」，还要**算遮挡**。
+
+        world-b5n8ic9o 的教训：矿在正前方脚格、头层那格还没挖开 ——
+        d=vert/tan45=1.12 看着没问题，可 45° 射线在边界处高 52.12，正好撞进头层那格（52~53）
+        的侧面；必须 tanθ > (眼高−目标格顶)/边界距离 才进得去，所以该用 60°。
+        这里直接对「每一档 × 每个站位距离」做射线采样，取第一条"先撞到矿格"的。
+        返回 (站 x, 站 z, 档位 th)；几何上都看不见 → None。
+        """
+        px, pz = observation["position"][0], observation["position"][2]
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        dx = t[0] - cx
+        dz = t[2] - cz
+        base = ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dz) else (0, (1 if dz > 0 else -1))
+        dirs = [base, (0, 1), (0, -1), (1, 0), (-1, 0)]
+        open_xz = self._vein_open_xz(observation)
+        seen = []
+        for u in dirs:
+            if u in seen:
+                continue
+            seen.append(u)
+            ux, uz = u
+            for th in (45, 60, 75, 30):
+                for b in (0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.8, 2.1, 2.4, 2.7):
+                    sx = t[0] + 0.5 - ux * b
+                    sz = t[2] + 0.5 - uz * b
+                    if (int(math.floor(sx)), int(math.floor(sz))) not in open_xz:
+                        continue              # 站位不在走过的矿道里 → 走不过去
+                    if self._vein_ray_first(observation, sx, sz, th, t):
+                        return (sx, sz, th)
+        return None
+
     def vein_step(self, observation):
         v = self.vein
         # ---- 0 · 收尾判据：背包实得 iron_ore ≥ VEIN_NEED → 立刻停挖，转「放熔炉」----
@@ -5827,32 +5925,29 @@ class Agent:
             # 再算出"站在离矿块多远射线正好穿过它"，就能必然命中：
             #   d = (眼高 − 矿块中心高度) / tan θ
             if not v.get("stand_done"):
-                eye = int(math.floor(py)) + 1.62
-                vert = eye - (t[1] + 0.5)
-                dx = t[0] - cx
-                dz = t[2] - cz
-                ux, uz = ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dz) \
-                    else (0, (1 if dz > 0 else -1))
-                stand = None
-                for th in (45, 60, 75, 30):
-                    d = vert / math.tan(math.radians(th))
-                    if 1.0 <= d <= 4.0:
-                        stand = (t[0] + 0.5 - ux * d, t[2] + 0.5 - uz * d, th, d)
-                        break
-                if stand is not None:
-                    v["stand_th"] = stand[2]
-                    gap = math.hypot(stand[0] - px, stand[1] - pz)
+                pick = self._vein_pick_stand(observation, t)
+                if pick is not None:
+                    v["stand_th"] = pick[2]
+                    gap = math.hypot(pick[0] - px, pick[1] - pz)
                     if gap > 0.25 and v.get("stand_n", 0) < 20:
                         v["stand_n"] = v.get("stand_n", 0) + 1
-                        act = self._walk_to_xz(observation, stand[0], stand[1], tol=0.2)
+                        act = self._walk_to_xz(observation, pick[0], pick[1], tol=0.2)
                         if act is not None:
                             if v["stand_n"] == 1:
-                                print(f"[VEIN] step={self.step} 反推站位：档位 {stand[2]}°"
-                                      f" → 站到 ({stand[0]:.2f},{stand[1]:.2f})"
-                                      f"（距矿 {stand[3]:.2f} 格）", flush=True)
+                                print(f"[VEIN] step={self.step} 反推站位：档位 {pick[2]}°"
+                                      f" → 站到 ({pick[0]:.2f},{pick[1]:.2f})"
+                                      f"（射线实测先命中矿格）", flush=True)
                             return act
+                else:
+                    v["stand_th"] = None
+                    print(f"[VEIN] step={self.step} 矿 {tuple(t)} 任何档位都算不出射线"
+                          f"（被挡或不在矿道里）→ 直接判对不准", flush=True)
                 v["stand_done"] = True
             yb, pb = EnvPerception.aim_at(observation, *t)
+            if v.get("stand_th") is not None:
+                # 用"算出来能进矿格"的那一档俯仰，不要被 aim_at 拉回中心角
+                pb = max(0, min(24, 12 + int(round(
+                    (float(v["stand_th"]) - float(observation["orientation"]["pitch"])) / 15))))
             if (yb != 0 or pb != 12) and v["aim"] < 12:
                 v["aim"] += 1
                 return self.aim(yb, pb)
@@ -7044,6 +7139,9 @@ class Agent:
             if self.tun_v2_stage is not None and self.placed_table and self.need_teardown:
                 self.tbl_stage = "BREAK"
                 self.phase = "TABLE"
+                # 拆台段的计数器/步号每次重新进这一段时清零（含新增的硬预算步号）
+                self.tt_brk_step, self.tt_aim_n = None, 0
+                self.tt_wait, self.tt_nudge = 0, 0
                 print(f"[TABLE2] step={self.step} 矿道补合成做完 → 先拆身后台子再回矿道",
                       flush=True)
                 return list(NOOP)
@@ -9059,6 +9157,15 @@ class Agent:
                 ux, uz = self.tun_hdir or (0, 1)
                 t = (cx - ux, int(math.floor(py)), cz - uz)
                 self.tt_table = t
+            # [我] 2026-12-03 批准：整段加**步数硬预算**，超了就收手回掘进。
+            _brk0 = getattr(self, "tt_brk_step", None)
+            if _brk0 is None:
+                self.tt_brk_step, _brk0 = self.step, self.step
+            if self.step - _brk0 > TBL_BREAK_BUDGET:
+                print(f"[TABLE2] step={self.step} 拆台超时（{self.step - _brk0} 步没捡回台子，"
+                      f"准心={name}{cur}）→ 收手回掘进", flush=True)
+                self.tbl_stage, self.tt_stage = None, "RESTORE"
+                return list(NOOP)
             # [我] 2026-12-03：判据是「捡到」—— 背包里的台子涨回来才算拆完。
             if inv.get("crafting_table", 0) >= max(1, self.tt_before):
                 print(f"[TABLE2] step={self.step} 身后台子已拆并捡回（{self.tt_break} 步）"
@@ -9068,37 +9175,88 @@ class Agent:
                 return list(NOOP)
             if cur == tuple(t) and name == "crafting_table":
                 self.tt_break += 1
+                self.tt_wait, self.tt_nudge = 0, 0
+                self.tt_looked = False
                 if self.tt_break > TBL_BREAK_MAX:
                     print(f"[TABLE2] step={self.step} 身后台子打不破（{self.tt_break} 步）"
                           f"→ 清标记走人", flush=True)
-                    self.tt_stage = "RESTORE"
+                    self.tbl_stage, self.tt_stage = None, "RESTORE"
                     return list(NOOP)
                 return [0, 0, 0, 12, 12, 3, 0, 0]
-            # 准心还没落到台子上 → 按坐标瞄，并在 ±1 档里轮着微调
-            # （15° 一档的量化会让准心偏到邻格：world-full9 步 3683 就是这么「一直没捡回」）
-            # 已经打过一段（说明台子被打掉了、只剩掉落物）→ 走到掉落点去捡：
-            # 掉落物必须在 1 格内才自动入包（world-jqc5s38v 就卡在 2 格外干等）。
-            if self.tt_break > 0:
-                d = math.hypot(t[0] + 0.5 - px, t[2] + 0.5 - pz)
-                if d > 1.0:
-                    act = self._walk_to_xz(observation, t[0] + 0.5, t[2] + 0.5, tol=0.6)
-                    if act is not None:
-                        return act
-            yb, pb = EnvPerception.aim_at(observation, *t)
-            offs = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, -1)]
-            _ai = getattr(self, "tt_aim_i", 0)
-            dy, dp = offs[_ai % len(offs)]
-            self.tt_aim_i = (_ai + 1) % len(offs)
-            yb2 = max(-12, min(12, (yb or 0) + dy))
-            pb2 = max(0, min(24, (pb if pb is not None else 12) + dp))
-            if (yb2, pb2) != (0, 12):
-                return [0, 0, 0, pb2, 12 + yb2, 0, 0, 0]
-            self.tt_break += 1
-            if self.tt_break > TBL_BREAK_MAX * 2:
-                print(f"[TABLE2] step={self.step} 一直没捡回台子（准心={name}{cur}）"
-                      f"→ 先回掘进", flush=True)
-                self.tbl_stage = None
-                self.tt_stage = "RESTORE"
+            # ---- 准心不在台子上：分两种情形处理 ----
+            if self.tt_break <= 0:
+                # 还没打中过它（台子多半还在）→ 保持原来的「±1 档轮换」瞄准去够到它，
+                # 但**每次尝试都计数**：原来靠「偏移被完全抵消 (0,12)」判已对准，
+                # 而 7 档偏移里相邻两档永远不相等 → 计数永远不涨、超时全是死代码。
+                self.tt_aim_n = getattr(self, "tt_aim_n", 0) + 1
+                if self.tt_aim_n > TBL_BREAK_AIM_MAX:
+                    print(f"[TABLE2] step={self.step} 一直瞄不到台子（准心={name}{cur}，"
+                          f"目标 {tuple(t)}）→ 清标记走人", flush=True)
+                    self.tbl_stage, self.tt_stage = None, "RESTORE"
+                    return list(NOOP)
+                yb, pb = EnvPerception.aim_at(observation, *t)
+                offs = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, -1)]
+                _ai = getattr(self, "tt_aim_i", 0)
+                dy, dp = offs[_ai % len(offs)]
+                self.tt_aim_i = (_ai + 1) % len(offs)
+                yb2 = max(-12, min(12, (yb or 0) + dy))
+                pb2 = max(0, min(24, (pb if pb is not None else 12) + dp))
+                if (yb2, pb2) != (0, 12):
+                    return [0, 0, 0, pb2, 12 + yb2, 0, 0, 0]
+                return list(NOOP)
+            # 已经打中过它（tt_break>0）→ 先算距离：没到位就**只管走**，别先瞄
+            # （走路的辅助会先把镜头摆平，跟"低头瞄那一格"会互相拉锯，一步都走不了）
+            d = math.hypot(t[0] + 0.5 - px, t[2] + 0.5 - pz)
+            if d > TBL_PICK_TOL:
+                # 走不动就低头核对一次：多半是「台子其实还在、就挡在那一格」
+                # （tt_break>0 只说明"打过它"，不代表已经打掉），核对到是台子 → 下一拍接着打。
+                _ld = getattr(self, "tt_last_d", None)
+                self.tt_last_d = d
+                if _ld is not None and d > _ld - 0.05:
+                    self.tt_stuck_n = getattr(self, "tt_stuck_n", 0) + 1
+                else:
+                    self.tt_stuck_n = 0
+                if self.tt_stuck_n >= 8:
+                    self.tt_stuck_n = 0
+                    yb, pb = EnvPerception.aim_at(observation, *t)
+                    if yb != 0 or pb != 12:
+                        return [0, 0, 0, max(0, min(24, pb)),
+                                12 + max(-12, min(12, yb)), 0, 0, 0]
+                    self.tt_looked = True
+                    return list(NOOP)
+                act = self._walk_to_xz(observation, t[0] + 0.5, t[2] + 0.5, tol=0.3)
+                if act is not None:
+                    return act
+                self.tt_aim_n = getattr(self, "tt_aim_n", 0) + 1
+                if self.tt_aim_n > TBL_BREAK_AIM_MAX:
+                    print(f"[TABLE2] step={self.step} 走不到掉落物那格（还差 {d:.2f} 格）"
+                          f"→ 收手回掘进", flush=True)
+                    self.tbl_stage, self.tt_stage = None, "RESTORE"
+                    return list(NOOP)
+                return list(NOOP)
+            # 已经站进 0.5 格：先低头核对一次「台子到底还在不在」（还在就打它，见本段开头）
+            if not getattr(self, "tt_looked", False):
+                yb, pb = EnvPerception.aim_at(observation, *t)
+                if yb != 0 or pb != 12:
+                    return [0, 0, 0, max(0, min(24, pb)),
+                            12 + max(-12, min(12, yb)), 0, 0, 0]
+                self.tt_looked = True
+                return list(NOOP)
+            # [我] 2026-12-03 批准：核对过了 → 站着等自动入包（掉落物 1 格内才吸），
+            # 每 TBL_PICK_WAIT 拍换一次位；world-j7gl7mob 停在 0.68 格、从没再靠近过。
+            self.tt_wait = getattr(self, "tt_wait", 0) + 1
+            if self.tt_wait == TBL_PICK_WAIT:
+                print(f"[TABLE2] step={self.step} 站在 {d:.2f} 格等 {TBL_PICK_WAIT} 拍没吸到"
+                      f"→ 后退 1 拍换位", flush=True)
+                return [2, 0, 0, 12, 12, 0, 0, 0]
+            if self.tt_wait == TBL_PICK_WAIT * 2:
+                print(f"[TABLE2] step={self.step} 后退过了 → 前进 1 拍回原位继续等",
+                      flush=True)
+                return [1, 0, 0, 12, 12, 0, 0, 0]
+            if self.tt_wait > TBL_PICK_WAIT * 3:
+                print(f"[TABLE2] step={self.step} 前后挪位也没吸到台子（{d:.2f} 格，"
+                      f"准心={name}{cur}）→ 收手回掘进", flush=True)
+                self.tbl_stage, self.tt_stage = None, "RESTORE"
                 return list(NOOP)
             return list(NOOP)
 
@@ -9177,6 +9335,8 @@ class Agent:
             self.tt_stage, self.tt_cell, self.tt_yaw0 = None, None, None
             self.tt_cands, self.tt_i = None, 0
             self.tt_tries, self.tt_break = 0, 0
+            self.tt_brk_step, self.tt_aim_n = None, 0
+            self.tt_wait, self.tt_nudge = 0, 0
             self.phase = "TUNNEL"
             print(f"[TABLE2] step={self.step} 事务完成 → 转回矿道继续挖", flush=True)
             return list(NOOP)
@@ -9219,6 +9379,8 @@ class Agent:
         self.tt_cands, self.tt_i = None, 0
         self.tt_yaw0 = None
         self.tt_tries, self.tt_break = 0, 0
+        self.tt_brk_step, self.tt_aim_n = None, 0
+        self.tt_wait, self.tt_nudge = 0, 0
         self.tbl_stage, self.tbl_a, self.tbl_home = None, None, None
         self.tbl_home_yaw = None
         self.placed_table = False
