@@ -49,11 +49,16 @@ SNAP_NEAR_GRID = 25.0       # 有变化
 SNAP_EMPTY_1 = 40.0         # 一次全空
 SNAP_EMPTY_2 = 60.0         # 连续两次全空
 FRESH_STEPS = 200           # 信息保质期
+DS_PITCH = 60.0             # 下坡核查的俯角（[我] 2026-12-05：下坡时摆 60° 俯瞰坡下）
+DS_ASK_MAX = 2              # "看不清"时最多换向再拍几次
+DS_RECHECK_GRID = 3.0       # "水在远处" → 再走几格复查一次
 FACT_RANGE = 8.0            # 精度红线：8 格内才算事实
 CALL_BUDGET = 250           # 调用预算
-STEP_CAP = 2500             # 步数上限（[我] 2026-12-03 定）：从开局算到这么多步还没把
+STEP_CAP = 4000             # 步数上限（[我] 2026-12-05 定：2500 → 4000）：从开局算到这么多步还没把
                             # 原木攒齐 → 立即收手、交回老链路。以前只有调用一条闸，
                             # 161 局那种「183 次调用赖到 6000 步、一个目标都没完成」就是这么来的。
+                            # 2500 的依据是"赖着不动"那批局；修好卡死/俯角互掐后 tree-46/tr12
+                            # 到 2500 步正常砍到 3/6 → 按 38 步/秒、官方 3600 秒可跑 7 万步，2500 太早。
 ASK_PER_TREE = 12           # 每棵树询问上限（现在只作参考值，硬上限见下）
 ASK_PER_TREE_HARD = 40      # 每棵树询问的**硬**上限（[我] 2026-12-02：24 太紧 → 40，净前进量为主）
 APPROACH_MIN = 2.0          # 一次询问之间"朝树方位"至少要净前进几格（[我] 2026-12-02 定）
@@ -411,6 +416,8 @@ class TreeStage:
         self._water_said = None                 # 准心撞水时只报一次（同一格不刷屏）
         self.fall_n = {}                        # 每格被判摔落几次（甲：第 2 次才永久封）
         self.leaf_blk_cell = None               # 正在破的"挡路树叶"
+        self.leaf_target = None                 # [我] 2026-12-05：破叶期间锁死的那一片（打不完不换）
+        self.leaf_n = 0
         self.leaf_blk_n = 0
         self._cen_said = None                   # 起跳前回中心只报一次
         self.busy_wait = 0                      # 手忙时推迟了几次询问（[我] 2026-12-02 定）
@@ -445,6 +452,13 @@ class TreeStage:
         self.odo = 0.0
         self.snap_gap = SNAP_NEAR_GRID
         self.empty_streak = 0
+
+        self.desc_base_y = None                 # 本地"每掉一格查一次"的基准高度（[我] 2026-12-05）
+        # 下坡核查（[我] 2026-12-05）：感知报「下坡」→ 摆 60° 俯瞰坡下、问模型有没有水/坑
+        self.ds_pending = False
+        self.ds_stage = None                    # None / AIM / ASK
+        self.ds_ask_n = 0
+        self.ds_recheck_left = None             # 还剩几格要复查（水在远处时用）
 
         # #9 A 阶段快照触发器（[我] 2026-11-29：只在没锁树时用）
         self.tr_last_pos = None
@@ -603,6 +617,50 @@ class TreeStage:
         同一片树叶最多打 LEAF_GIVE_UP 拍（防死磕），打掉就自然恢复。
         """
         cell, name, dist = self._hit_cell(observation)
+        # [我] 2026-12-05 定：**破叶期间锁死这一片** —— 记住坐标，每拍先把它对准再打，
+        #   前进/后退/动作组一律不许插拍。
+        #   依据 tree-46/tr21 步 348~408：叶子要 10~12 拍，可实测每段只打 3~6 拍就被
+        #   「前进 / NOOP / 后退」打断，进度一断就清零 → 树叶永远打不掉（同一列连碰三片）。
+        if self.leaf_target is not None:
+            _t = self.leaf_target
+            _ok = (cell is not None and tuple(int(v) for v in cell) == _t
+                   and name in LEAVES and dist is not None and float(dist) <= REACH)
+            if _ok:
+                self.leaf_n += 1
+                self.leaf_aim_n = 0
+                if self.leaf_n > LEAF_GIVE_UP:
+                    self.leaf_stuck.add(_t)
+                    self.say(f"挡路树叶 {_t} 打了 {LEAF_GIVE_UP} 拍还在 → 先放过这一片")
+                    self.leaf_target, self.leaf_n = None, 0
+                    return None
+                return list(ATTACK)
+            # 准心没落在它上面 → **站着把它对准**（不移动，别把进度清零）
+            _ld = math.hypot(float(_t[0]) + 0.5 - float(pos[0]),
+                             float(_t[2]) + 0.5 - float(pos[2]))
+            if _ld > REACH + 1.0:          # 走远了、够不着 → 放弃这一片，别对着空气瞄
+                self.say(f"挡路树叶 {_t} 已经够不着（{_ld:.1f} 米）→ 放手")
+                self.leaf_target, self.leaf_n = None, 0
+                return None
+            try:
+                fx, fy, fz = face_centers(pos, _t)[0]
+            except Exception:
+                fx = fy = fz = None
+            if fx is not None:
+                yb, pb = _bins_to_point(pos, orient, (fx, fy, fz))
+                if yb != 0 or pb != 12:
+                    self.leaf_aim_n = getattr(self, "leaf_aim_n", 0) + 1
+                    if self.leaf_aim_n > 20:      # 20 拍还转不到它 → 放手，别对着空气一直转
+                        self.say(f"挡路树叶 {_t} 20 拍没转到位 → 放手")
+                        self.leaf_target, self.leaf_n = None, 0
+                        self.leaf_aim_n = 0
+                        return None
+                    act = list(NOOP)
+                    act[3] = pb
+                    act[4] = 12 + yb
+                    return act
+            self.say(f"挡路树叶 {_t} 已经没了 → 继续走")
+            self.leaf_target, self.leaf_n = None, 0
+            return None
         if name not in LEAVES or cell is None or dist is None:
             return None
         try:
@@ -627,7 +685,8 @@ class TreeStage:
             self.say(f"挡路树叶 {key} 打了 {LEAF_GIVE_UP} 拍还在 → 先放过这一片")
             return None
         if self.leaf_blk_n == 1:
-            self.say(f"挡路的树叶 {key}（{d:.1f} 米）→ 先破掉再往前走")
+            self.say(f"挡路的树叶 {key}（{d:.1f} 米）→ 锁死这一片，先对准再连打")
+        self.leaf_target, self.leaf_n = key, 0
         self._lock_mine(key)
         return list(ATTACK)
 
@@ -649,6 +708,15 @@ class TreeStage:
         #   现在：不管这一拍想干什么，只要准心命中水就拦下来先核面前那一列。
         if not act or len(act) < 3:
             act = list(NOOP)
+        # [我] 2026-12-05 定：**退出水面之后转 90° 再走** —— 水在正前方时，转 60° 还留着
+        #   30° 朝水的分量，两三步又进水（tr19/tr20 在岸边来回跳 26/43 次）；
+        #   90° 才是沿岸平行走。这一条必须放在"准心不是水就 return"之前，否则上岸后永远走不到。
+        if getattr(self, "water_turn_left", 0) > 0:
+            self.water_turn_left = self.water_turn_left - 1
+            self.say("退出水面 → 转 90° 沿岸换方向")
+            act2 = list(NOOP)
+            act2[4] = 12 + 6                       # 6 档 = 90°
+            return act2
         cell, name, dist = self._hit_cell(observation)
         n = str(name or "")
         if cell is None or "water" not in n:
@@ -664,6 +732,33 @@ class TreeStage:
         fx, fz = front_cell(pos, yaw)
         cf = self.map.cell(fx, fz)
         self.map.note_water(cell[0], cell[2], n)
+        # [我] 2026-12-05 定：**平高水域走进去的补救** —— 水跟岸一样高、不低头看不见，
+        #   一旦准心在 1.5 米内读到自己这一格/贴着自己那一格是水，就是"已经站进去了"：
+        #     ① 这一拍改发「后退一格 + 跳」回到岸上
+        #     ② 把这一格标成验过的水（以后不再往这里走）
+        #   依据 tree-46/tr17：步 1331~1349 平视滑进湖面，准心一直是"打空"，水门和
+        #   "每降一格"都不触发；步 1349 才读到 water@0.7，之后 NOOP 到淹死（步 2010）。
+        pcell = (int(math.floor(pos[0])), int(math.floor(pos[1])), int(math.floor(pos[2])))
+        _in_water = (d <= 1.5 and cell is not None
+                     and cell[0] == pcell[0] and cell[2] == pcell[2]
+                     and abs(int(cell[1]) - pcell[1]) <= 1)
+        if _in_water:
+            cw = self.map.cell(cell[0], cell[2])
+            cw["step"] = 0
+            cw["mark"].add("验")
+            self.water_back = getattr(self, "water_back", 0) + 1
+            if self.water_back <= 3:
+                self.say(f"发现自己站进水里（命中 {n} {cell} {d:.1f} 米）→ 后退一格+跳，回到岸上；"
+                         f"这一格标成水（第 {self.water_back} 次）")
+                act = list(NOOP)
+                act[0] = 2                       # 后退
+                act[2] = 1                       # 同时起跳，跨回岸上
+                self.water_turn_left = 1         # 退出来之后下一拍转 90° 换方向
+                return act
+            self.say(f"连退 {self.water_back - 1} 次还在水里 → 沿原路退 3 格")
+            self.water_back = 0
+            return self._corner_escape()
+        self.water_back = 0
         if (cell[0], cell[2]) != (fx, fz):
             # [我] 2026-12-01：命中的水格**坐标是确定的** → 直接封（永久，验过是水），不留成"猜的"
             cw = self.map.cell(cell[0], cell[2])
@@ -680,10 +775,13 @@ class TreeStage:
         #     ① 这一列正在核 → 放行动作，让核对流程自己走（不重复拦）
         #     ② 这一列已核过是水、且绕行已经开跑 → 放行动作（绕行每格自己先核，不会踩进水）
         #     ③ 其余（没核过 / 还没开始绕）→ 拦下：先把绕行开起来、或先低头核一次
-        _insp_same = (self.insp_on and self.insp_cell is not None
-                      and (int(self.insp_cell[0]), int(self.insp_cell[2])) == (fx, fz))
-        if _insp_same:
-            return act                                     # ① 正在核这一列 → 别再拦
+        # [我] 2026-12-05 定：**只要正在核对，就一律放行** —— 让核对自己去转正 / 低头 / 读数。
+        #   旧写法要求 `insp_cell` 已经有值才放行，可核对第一步"先转到轴向"时 insp_cell 还是 None
+        #   → 条件不成立 → 水门每拍把核对的"转 45°"动作丢掉、返回 NOOP → 转不动 → 下一拍又要求转同样角度。
+        #   实测 tree-46/tr16：insp_on=True、insp_cell=None、inner 每拍都是 [0,0,0,12,15,…]，
+        #   连续 1500+ 拍原地死锁，收手时只拿到 5 根原木。
+        if self.insp_on:
+            return act                                     # ① 正在核对 → 别再拦，让核对走完
         if "验" in cf["mark"]:
             _detouring = (self.b_det_ang is not None) if self.has_tree else (self.a_det_ang is not None)
             if _detouring:
@@ -707,6 +805,13 @@ class TreeStage:
         self.group = None                                 # 打断正在执行的动作组
         if not self.insp_on:                              # ③ 还没核过 → 低头核一次
             self._start_inspect(f"面前那一列 ({fx},{fz}) 还没核过 → 先低头看一眼")
+        # [AI] 2026-12-05 诊断（只打印，不改行为）：tree-46/tr14 在这条路上 3441 拍没有一行日志，
+        #   要看清到底是"核对没跑起来"还是"inner 每拍返回 NOOP"。每 60 拍打一行。
+        self._wg_n = getattr(self, "_wg_n", 0) + 1
+        if self._wg_n % 60 == 1:
+            self.say(f"[水门诊断] 第{self._wg_n}拍 insp_on={self.insp_on} "
+                     f"insp_cell={self.insp_cell} stage={self.insp_stage} "
+                     f"前格=({fx},{fz}) 命中水={cell} inner={act}")
         return list(NOOP)
 
     def step(self, observation):
@@ -815,6 +920,12 @@ class TreeStage:
         self.just_rose = (self.prev_y is not None and _y_now > self.prev_y + 0.05)
         self.prev_y = _y_now
 
+        # [我] 2026-12-05 定：**每下降一格就在本地核一次「前方那一列」**（不问模型）。
+        #   依据 world-5q8pzvlr / tree-46(tr10)：y 62→61 是顺坡滑下去的，
+        #   "空→水"快照要等水进到准心 10 米内才触发（那次是步 630、准心离水 0.6 米），
+        #   那时人已经站进水里，再拦只能原地泡到死（310 拍 NOOP → 淹死）。
+        self._descend_check(_y_now)
+
         # [我] 2026-12-01 定（甲）：**"跳失败"按整次跳跃算** ——
         #   起跳（y 涨）→ 落地（y 回到起跳高度）→ 看水平挪没挪；
         #   没挪 = 失败一次。连续 T4_FAIL_TRIES 次失败才允许进 T4
@@ -908,6 +1019,11 @@ class TreeStage:
 
         # ④' 危险检查（第 7 条 ⑤ / #14）：模型报了水/坠落/峭壁 → 对「前方一格」本地读一次
         act = self._inspect_step(observation)
+        if act is not None:
+            return act
+
+        # ④'' 下坡核查（[我] 2026-12-05）：感知报了「下坡」→ 摆 60° 俯瞰坡下问模型有没有水/坑
+        act = self._downslope_step(observation)
         if act is not None:
             return act
 
@@ -1033,6 +1149,12 @@ class TreeStage:
         """第 8 条：检查中不干预；近档不约束；远/中且非上坡下坡 → 平视；快照前回平视。"""
         if self.insp_on:
             return None                       # 第 8 条 1：正在做危险检查 → 不干预视角
+        # [我] 2026-12-05：下坡核查正在摆 60° 俯瞰/等模型回答 → 平视规则**让位**。
+        #   否则平视把俯仰掰回 0°、下坡核查再压回 60°，一拍一换、人原地不动。
+        #   依据 tree-46/tr11 步 250~2500：动作在 8/16 之间每拍翻一次，准心 0°=wood、60°=grass，
+        #   2281 拍一步没走，树阶段 0 原木收手。
+        if self.ds_pending or self.ds_stage is not None:
+            return None
         if getattr(self, "_checking_pitch", None) is not None:
             want = self._checking_pitch
             pb = self._pitch_act(observation, want)
@@ -1309,6 +1431,121 @@ class TreeStage:
         self.insp_grass_hits = 0           # [我] 2026-12-03：脚下草/雪层挡射线，打掉几次了
         if why:
             self.say(why)
+
+    # ── 下坡核查（[我] 2026-12-05）────────────────────────────────────
+    def _descend_check(self, y_now):
+        """每下降一格（≥0.9）→ 本地发起一次「前方那一列」的核对（不问模型）。
+
+        [我] 2026-12-05：「下降一格就开本地一下」。依据 tree-46(tr10)：
+        y 62→61 是顺坡滑进去的，等快照触发（准心离水 0.6 米）人已经在水里了。
+        """
+        if self.desc_base_y is None or y_now > self.desc_base_y + 0.05:
+            self.desc_base_y = y_now
+            return False
+        if y_now <= self.desc_base_y - 0.9:
+            self.desc_base_y = y_now
+            if not self.insp_on:
+                self._start_inspect(f"往下掉了一格（y={y_now:.1f}）→ 本地核一下前方那一列")
+                return True
+        return False
+
+    def _downslope_step(self, observation):
+        """感知报「下坡」→ 本地摆 60° 俯角俯瞰坡下 → 拍图问模型有没有水/坑 → 按情况处理。
+
+        四种情况（[我] 2026-12-05 逐条确认）：
+          ① 水在眼前 1~2 格 → 不前进，把「前方那一列」拦掉，交给已有的轴向绕行沿岸边走
+          ② 水在 5 格以内   → 同上（拦掉、绕）
+          ③ 水在远处        → 照常走，走 DS_RECHECK_GRID 格后再核一次
+          ④ 看不清/问不出   → 不前进，换 45° 方向再拍一次（最多 DS_ASK_MAX 次），仍不行就按危险拦下
+
+        依据 world-5q8pzvlr：步 74~241 下坡 33 格，本地拦人机制全部不成立（水门要准心命中水，
+        平视时水面在脚下方、射线整段掠过），模型也只被问过 0 次 → 一路滑进湖里淹死（步 881）。
+        """
+        if self.ds_recheck_left is not None:
+            self.ds_recheck_left -= max(0.0, float(getattr(self, "moved_now", 0.0) or 0.0))
+            if self.ds_recheck_left <= 0:
+                self.ds_recheck_left = None
+                self.ds_pending = True
+                self.ds_stage = None
+                self.ds_ask_n = 0
+                self.say("下坡核查：走够复查距离 → 再俯瞰一次坡下")
+        if not self.ds_pending:
+            return None
+        # 正在砍树/捡掉落物/近档瞄准 → 这一拍不插队
+        if self.chop_cell is not None or self.pick_col is not None or self._is_near():
+            return None
+        pos = self._pos(observation)
+        orient = self._orient(observation)
+        _fc = front_cell(pos, float(orient.get("yaw", 0.0)))
+        tgt = (int(_fc[0]), int(math.floor(float(pos[1]))), int(_fc[1]))   # 前方那一列（带 y，_mark_unwalkable 要 3 元）
+        if self.ds_stage is None:
+            self.ds_stage = "AIM"
+        if self.ds_stage == "AIM":
+            pb = self._pitch_act(observation, DS_PITCH)
+            if pb != 12:
+                act = list(NOOP)
+                act[3] = pb
+                return act
+            self.ds_stage = "ASK"
+            return list(NOOP)
+        # ---- ASK ----
+        data = self._ask_downslope(observation)
+        self.ds_stage = None
+        if data is None:
+            self.ds_ask_n += 1
+            if self.ds_ask_n <= DS_ASK_MAX:
+                self.say(f"下坡核查：这次没问出结果 → 转 45° 再看（第 {self.ds_ask_n} 次）")
+                act = list(NOOP)
+                act[4] = 12 + 3            # 3 档 = 45°
+                return act
+            self.say("下坡核查：连续问不出结果 → 按危险处理，不往前走了")
+            self._mark_unwalkable(tgt, "")
+            self.ds_pending = False
+            return list(NOOP)
+        water = str(data.get("水") or "无")
+        far = str(data.get("远近") or "")
+        pit = str(data.get("坑") or "无")
+        self.say(f"下坡核查：模型答 水={water} 远近={far or '无'} 坑={pit}")
+        if pit not in ("无", "", "未知", "None"):
+            self._mark_unwalkable(tgt, "")
+            self.say("下坡核查：坡下有坑/悬崖 → 前方这一列拦掉，交绕行")
+            self.ds_pending = False
+            return list(NOOP)
+        if water in ("无", "", "未知", "None"):
+            self.say("下坡核查：坡下没有水/坑 → 继续走")
+            self.ds_pending = False
+            return list(NOOP)
+        if far in ("远", "很远"):
+            self.say(f"下坡核查：水在远处 → 先照常走，{DS_RECHECK_GRID:.0f} 格后再核")
+            self.ds_pending = False
+            self.ds_recheck_left = DS_RECHECK_GRID
+            return list(NOOP)
+        self._mark_unwalkable(tgt, "water")
+        self.say(f"下坡核查：坡下有水（{far or '近'}）→ 前方这一列拦掉，交绕行/沿岸边走")
+        self.ds_pending = False
+        return list(NOOP)
+
+    def _ask_downslope(self, observation):
+        """拍一张（当前已是 60° 俯角）问模型：坡下有没有水/坑、水多远。失败返回 None。"""
+        pos = self._pos(observation)
+        orient = self._orient(observation)
+        prompt = (
+            "**你是《我的世界》的玩家，正在游玩 1.11.2 版本的 Minecraft，你现在扮演的就是游戏里的这个人物。**\n"
+            "这张图是**低头往坡下看**的画面。只回答下面两件事，直接给 JSON：\n"
+            f"你位置 x={pos[0]:.1f} y={pos[1]:.1f} z={pos[2]:.1f}，"
+            f"朝向 {float(orient.get('yaw', 0.0)):.0f}° 俯仰 {float(orient.get('pitch', 0.0)):.0f}°。\n"
+            "①坡下/眼前有没有**水**（湖、河、水面反光都算）？"
+            '有 → "水":"有"，再给 "远近":"眼前 / 近 / 远"'
+            "（眼前 = 就在脚边一两格；近 = 五格以内；远 = 更远、只是看到一片水面）；没有 → \"水\":\"无\"。\n"
+            "②坡下有没有**深坑 / 悬崖 / 大落差**？有 → \"坑\":\"有\"，没有 → \"坑\":\"无\"。\n"
+            "**不要思考太多，一眼看完就落笔，不要推演走法。**\n"
+            '输出 JSON，例如 {"水":"无","远近":"无","坑":"无"}\n'
+        )
+        raw = self._call(prompt, observation.get("image_jpeg_base64"))
+        data = self._parse_json(raw)
+        if not data:
+            return None
+        return data
 
     def _inspect_step(self, observation):
         """模型报了 水/坠落/峭壁 → 低头读「前方那一列」。
@@ -2251,6 +2488,17 @@ class TreeStage:
             if yaw_t is not None:       # 没报位置 → 不写这一条面（[我] 2026-12-01）
                 self.map.add_face("地形", terrain, yaw_t, span, band, self.step_no)
 
+        # [我] 2026-12-05 定：**报了下坡就摆 60° 俯瞰坡下、问模型有没有水/坑**。
+        #   依据 world-5q8pzvlr：步 74~241 下坡 33 格，本地一条拦人机制都不成立
+        #   （水门要准心命中水，可平视时水面在脚下方、射线整段掠过），模型也只被问过 0 次
+        #   （上一次感知"两次没报出树"→ 间隔拉到 40 格，这 33 格没到阈值）→ 一路滑进湖里淹死。
+        if terrain == "下坡":
+            self.ds_pending = True
+            self.ds_stage = None
+            self.ds_ask_n = 0
+            self.ds_recheck_left = None
+            self.say("感知报「下坡」→ 下一拍摆 60° 俯角俯瞰坡下，问模型有没有水/坑")
+
         water = str(data.get("水") or "未知")
         if water in WATERS and yaw_w is not None:
             self.map.note_water(pos[0] - math.sin(math.radians(yaw_w)) * band[0],
@@ -3064,8 +3312,17 @@ class TreeStage:
         logs = self.log_count(observation)
         if self.pick_col is None:
             return None
-        if logs > self.pick_before:
-            self.say(f"捡到了（原木 {self.pick_before}→{logs}）→ 继续找下一棵")
+        pos = self._pos(observation)
+        yaw = float(self._orient(observation).get("yaw", 0.0))
+        tx, tz = self.pick_col
+        # 照老 pick 的做法：按"到那一列中心"的实际距离判，≤1.2 米就站着等拾取
+        dist = math.hypot(float(tx) + 0.5 - float(pos[0]), float(tz) + 0.5 - float(pos[2]))
+        # [我] 2026-12-05 定：**必须先走到掉落点，才算"捡到了"** ——
+        #   掉落物拾取半径比 1.2 格大，半路就会吸到 1 根；旧写法一见原木涨就收工，
+        #   结果 tree-46/tr14 砍破 4 块只拿回 1 根（步 530 离树干列还有 2.07 格就结束）。
+        if logs > self.pick_before and dist <= 1.2:
+            self.say(f"走到树下了，捡到（原木 {self.pick_before}→{logs}，距树干列 {dist:.2f} 格）"
+                     f"→ 继续找下一棵")
             self._end_pick()
             return None
         self.pick_n += 1
@@ -3073,11 +3330,6 @@ class TreeStage:
             self.say(f"在树干那一列附近站了 {PICK_MAX_TICKS} 拍还是没捡到 → 不追了")
             self._end_pick()
             return None
-        pos = self._pos(observation)
-        yaw = float(self._orient(observation).get("yaw", 0.0))
-        tx, tz = self.pick_col
-        # 照老 pick 的做法：按"到那一列中心"的实际距离判，≤1.2 米就站着等拾取
-        dist = math.hypot(float(tx) + 0.5 - float(pos[0]), float(tz) + 0.5 - float(pos[2]))
         if dist <= 1.2:
             return list(NOOP)                      # 站在掉落点旁边 → 等它飘进包里
         dx = int(tx) - int(math.floor(pos[0]))

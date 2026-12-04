@@ -9709,9 +9709,14 @@ class Agent:
                    if self.tbl_axis == 0
                    else (int(math.floor(px)), int(math.floor(py)), self.tbl_b))
             # 背包里已经没有工作台 = 之前放的那张没落住/已被拆 → 收尾
-            yb, pb = EnvPerception.aim_at(observation, *tgt)
-            if yb != 0 or pb != 12:
-                return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
+            # [我] 2026-12-05 定：**打掉之后只走不瞄** —— 台子没了那一格就是空气，掉落物不是方块，
+            #   再"瞄准那一格"只会和目标角来回掰：world-5q8pzvlr 步 3045~3204 俯仰 0°↔45° 抖了 160 拍，
+            #   人一步没挪，141 步预算到点收手、台子留在地里（后面补合成因此永远推不出配方）。
+            #   所以只有"还没打过"（tbl_break == 0，台子还在/还没对上）时才瞄准；打过之后只管走到掉落点。
+            if self.tbl_break == 0:
+                yb, pb = EnvPerception.aim_at(observation, *tgt)
+                if yb != 0 or pb != 12:
+                    return [0, 0, 0, pb, 12 + yb, 0, 0, 0]
             # [我] 2026-12-03：**判据改成「捡到」** —— 背包里的工作台数量涨回来才算拆完。
             # 原来「准心不在台子上」就直接判已拆，world-full8 里就这样 0 步判拆、
             # 台子还立在世界里、背包是 0 张 → 后面合铁镐连发 8 次全废。
