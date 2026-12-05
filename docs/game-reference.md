@@ -796,3 +796,24 @@ docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap
 
 - 下午**连续跑十几局后**，即使单局串行也会触发 429：`g26` 步 4573 报 `模型调用失败 HTTP 429` → `URLError` → `accounting_error`。
 - 处置：连续跑局之间歇 5~10 分钟再开。
+
+### 2026-12-05 深夜补记（树坑 / 工作台 / 矿脉遮挡）
+
+| 事实 | 性质 | 证据 | 建议归入 |
+|---|---|---|---|
+| 掉进树干被挖出的坑（低 1 格）后，前方是 1 格台阶、头顶又有树叶时，**前进+跳都推不动**（181 拍零位移） | 实测 | `run/ms42-out` `steps.jsonl` 3380~3560：141 次前进、`act[2]=0`、y 恒 69.0 | §14 走不动/卡住 |
+| 工作台"对不准放置面"连续 4 次会触发**整局禁放台子**（旧行为，现已改为冷却 200 拍 + 换候选） | 实测 | `run/ms44-out` 步 1553~1622（两侧各 2 次失败） | §12 工作台 |
+| 同一列上下叠两块铁矿时，射线**先命中上面那块**，下面那块永远"对不准"（1200+ 次、矿道↔矿脉弹 414 次） | 实测 | `run/ms44-out` 步 11797~14774 | §13 矿脉 |
+
+## 23 · 跑局产物与统计口径（2026-12-05 实测，315 局）
+
+- **`result.json` 结构**：顶层只有 `episodes` 与 `summary`；每局的里程碑、判定、调用都挂在 `episodes[0]` 下。
+- **判定字段坑**：`episodes[0].metrics.task_success` 在本地练习场景下**恒为 false**（本地不计分，`scored:false`）。
+  判该局是否达成目标要看 `episodes[0].objectives[*].completed` 是否全部为 true。
+  实测：313 局用 `task_success` 判 → 达成 0 局；改用 objectives → 57 局（后续 58 局），与已知的铁镐局数吻合。
+- **其它可用字段**：`metrics.action_count`（步数）、`metrics.deaths`、`metrics.invalid_actions`、
+  `api.calls` / `api.tokens`、`scenario.goals`、`termination`（如 `tutorial_step_limit`）。
+- **统计脚本**：`submit/_stats_history.py`（分组与版本切分）、`submit/_scan_timeline.py`（逐局世界名/日期/达成）。
+- **日期取法**：`result.json` 的 mtime 即该局写入日；`run/` 下目录名是随机 world-xxx，不含日期。
+- **`agent.zip` 加载**：官方加载器 `evaluation_adapters/minecraft_contestant.py::load_agent` 把 ZIP 内所有文件解压到同一目录、
+  加入 `sys.path` 并切换工作目录后再加载 `agent.py`；因此包内必须同时有 `agent.py`、`config.json`、`tree_stage.py`。
