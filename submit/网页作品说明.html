@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>网页作品说明 · 无界探索：开放世界智能体</title>
+<style>
+  :root{
+    --ink:#16202c; --sub:#64748b; --line:#e3e9ef; --wash:#f7fafc;
+    --blue:#1f4e79; --blue2:#2f6fa5; --accent:#c2410c;
+  }
+  *{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0; background:#fcfdfe; color:var(--ink);
+    font-family:"Microsoft YaHei","PingFang SC","Segoe UI",system-ui,sans-serif;
+    font-size:16px; line-height:1.85; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1040px; margin:0 auto; padding:72px 44px 96px;}
+
+  /* ---------- 页头 ---------- */
+  .kicker{font-size:12.5px; letter-spacing:3px; color:var(--sub); text-transform:uppercase;}
+  h1{font-size:38px; line-height:1.35; margin:16px 0 18px; font-weight:700; letter-spacing:.3px;}
+  .lede{font-size:17px; color:#33475b; margin:0 0 26px; max-width:760px;}
+  .meta{display:flex; flex-wrap:wrap; gap:10px; padding-bottom:30px; border-bottom:1px solid var(--line);}
+  .tag{font-size:13px; color:var(--blue); background:#f1f6fb; border:1px solid #dbe7f2;
+       border-radius:999px; padding:3px 14px;}
+
+  /* ---------- 章节 ---------- */
+  section{margin-top:52px;}
+  .head{display:flex; align-items:baseline; gap:16px; margin-bottom:22px;}
+  .no{font-size:34px; font-weight:800; color:#d7e4f0; letter-spacing:-1px; line-height:1;}
+  h2{font-size:22px; margin:0; font-weight:700; letter-spacing:.3px;}
+  .rule{flex:1; height:1px; background:var(--line); margin-left:6px;}
+
+  p{margin:12px 0;}
+  .card{background:#fff; border:1px solid var(--line); border-radius:16px; padding:28px 30px;}
+
+  /* ---------- 架构图 ---------- */
+  .layers{display:flex; flex-direction:column; gap:8px; margin:6px 0 4px;}
+  .layer{display:flex; gap:10px; align-items:stretch;}
+  .ltag{flex:0 0 92px; border-radius:10px; color:#fff; font-size:13px; font-weight:700;
+        display:flex; align-items:center; justify-content:center; text-align:center; padding:8px 6px;}
+  .lbody{flex:1; background:#fff; border:1px solid #dbe7f2; border-radius:10px;
+         padding:12px 16px; font-size:13.5px; color:#33506e; line-height:1.7;}
+  .lbody b{color:var(--blue);}
+
+  /* ---------- 取舍引用块 ---------- */
+  .picks{margin:24px 0 0; padding:0; list-style:none; counter-reset:p;}
+  .picks li{counter-increment:p; position:relative; padding:16px 20px 16px 52px;
+            background:#fdfaf8; border-left:3px solid var(--accent); border-radius:0 10px 10px 0;
+            margin:12px 0; font-size:14.5px; color:#3c4a58; line-height:1.85;}
+  .picks li::before{content:counter(p); position:absolute; left:16px; top:16px;
+    width:22px; height:22px; border-radius:50%; background:var(--accent); color:#fff;
+    font-size:12px; font-weight:700; display:flex; align-items:center; justify-content:center;}
+
+  /* ---------- 代码 / 目录树 ---------- */
+  pre{background:var(--wash); border:1px solid var(--line); border-radius:12px;
+      padding:18px 20px; margin:14px 0; overflow-x:auto;
+      font-family:Consolas,"Cascadia Mono",monospace; font-size:13px; line-height:1.75; color:#28405a;}
+  code{font-family:Consolas,"Cascadia Mono",monospace; font-size:13.5px;
+       background:#f1f6fb; border:1px solid #e0eaf3; border-radius:5px; padding:1px 6px; color:#1f4e79;}
+  pre code{background:none; border:none; padding:0; color:inherit; font-size:13px;}
+
+  /* ---------- 表 ---------- */
+  table{width:100%; border-collapse:collapse; font-size:14.5px; margin:14px 0 4px;}
+  th{text-align:left; font-weight:700; color:var(--blue); background:#f1f6fb;
+     padding:11px 14px; border-bottom:1px solid #d7e3ee; white-space:nowrap;}
+  td{padding:12px 14px; border-bottom:1px solid var(--line); vertical-align:top;}
+  tr:last-child td{border-bottom:1px solid #d7e3ee;}
+
+  .note{font-size:13px; color:var(--sub); margin-top:14px;}
+  ol.steps{margin:12px 0; padding-left:22px; font-size:14.5px;}
+  ol.steps li{margin:8px 0;}
+
+  footer{margin-top:64px; padding-top:22px; border-top:1px solid var(--line);
+         font-size:13px; color:var(--sub); line-height:2;}
+
+  @media (max-width:760px){
+    .wrap{padding:44px 20px 64px;}
+    h1{font-size:26px;}
+    .layer{flex-direction:column;}
+    .ltag{flex:none;}
+    .no{font-size:26px;}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="kicker">2026「无界杯」UESTC AI 挑战赛 · 世界探索智能体赛道 · WJ-OW-001</div>
+  <h1>无界探索：从零背包到铁镐的分阶段确定性智能体</h1>
+  <p class="lede">让模型只做它擅长的判断，其余交给本地几何与状态机——在无 GPU 的普通电脑上，
+  用官方镜像与赛事指定模型，从空背包走通木制、石器、铁器三条科技链。</p>
+  <div class="meta">
+    <span class="tag">队名 Meowta</span>
+    <span class="tag">MineDojo · Minecraft 1.11.2</span>
+    <span class="tag">官方 Docker 镜像</span>
+    <span class="tag">模型 deepseek-flash</span>
+    <span class="tag">2026 年 12 月 5 日</span>
+  </div>
+
+  <!-- ============ 01 技术路线 ============ -->
+  <section id="s1">
+    <div class="head"><div class="no">01</div><h2>技术路线</h2><div class="rule"></div></div>
+
+    <p>官方计分规则里最关键的一条是：<b>效率分只按环境步数算</b>，模型调用与 Token 不计步、也不直接计分。
+    单次模型调用约 13 秒，若 300 次全部用满，光等模型就要吃掉单局 3600 秒的大半。所以系统做成
+    「本地状态机驱动的技能库」，模型只在树阶段被调用：判断有没有树、树在哪个方位、画面里偏左偏右、大概多远，且只输出严格 JSON。</p>
+
+    <div class="layers">
+      <div class="layer">
+        <div class="ltag" style="background:#3f6d94">规划层<br><span style="font-weight:400;font-size:11.5px">不调模型</span></div>
+        <div class="lbody"><b>背包 + 依赖图</b>：铁镐 ← 铁锭 ← 铁矿 ← 石镐 ← 木镐 ← 工作台 ← 木板 ← 原木，每步比对得出唯一子目标；
+        <b>阶段派发</b>：找树 / 下挖 / 工作台 / 合成 / 矿道 / 矿脉 / 熔炼 / 支线。</div>
+      </div>
+      <div class="layer">
+        <div class="ltag" style="background:#4b7ba6">感知层</div>
+        <div class="lbody"><b>截图问答</b>（唯一用模型处）：有没有树、水平偏移、远近，只输出严格 JSON；
+        <b>本地定位与传感</b>：把模型报的方位换算成转向与俯仰，并读位置、朝向、准心命中方块与距离。</div>
+      </div>
+      <div class="layer">
+        <div class="ltag" style="background:#5789b3">执行层</div>
+        <div class="lbody"><b>两格交界下挖</b>（跨两列站位，挖哪一列都不掉）· <b>工作台事务</b>（放 → 合成 → 拆 → 捡回）·
+        <b>水平矿道</b>（七个读数扫描 + 逐格地板核验）· <b>矿脉跟进</b>（射线穿格选档，挖完核对四格）。</div>
+      </div>
+      <div class="layer">
+        <div class="ltag" style="background:#6694c0">动作层</div>
+        <div class="lbody"><b>15 个阶段的状态机</b>：发现 → 靠近 → 对准 → 挖掘 → 拾取；旁支有导航、清障、阶梯、跳跃、回退、合成。
+        技能意图最终翻成环境要求的 8 个整数动作。</div>
+      </div>
+      <div class="layer">
+        <div class="ltag" style="background:#7aa5cb">预算层</div>
+        <div class="lbody"><b>调用上限</b>（单局 300 次，解析失败不重试）· <b>分段硬预算</b>（按步数计）·
+        <b>零成本自检 54 项</b>（不开 Docker、不调模型，几秒出结果）。</div>
+      </div>
+    </div>
+
+    <h3 style="font-size:16px;margin:34px 0 0;color:var(--blue)">三处最有代表性的取舍</h3>
+    <ol class="picks">
+      <li>本文对视觉可用性做过实测。取 177 张真实地形截图交给模型：树这类大目标能稳定识别，但肉眼清晰可见的裸露石块会被报成“没有石头”。结论是视觉适合做“大目标、粗方位”的判断，不适合做小目标检索。</li>
+      <li>矿道长度由石镐数量反推，而不是凭感觉：石镐 131 点耐久、挖一块石头约 2.0 点，即一把约 65.5 格；<b>7 把合计 458 格</b>，按每步新扫 7 格计算，458 格内至少撞见一窝的概率为 <b>95.3%</b>。九成把握只需 5.3 把（346 格），本文取 7 把，留约 5 个百分点余量。再加到 8 把反而略降：期望分在 6 把为 21.05、7 把为 21.04、8 把为 20.88——多出的耐久要靠多挖圆石、多合成换来，概率上的收益被步数成本吃掉。</li>
+      <li>看到铁矿后不做“跟随矿脉”这类笼统处理，而是先判断这块矿在头层还是脚层，再对“档位 × 站位距离”做射线穿格采样，取第一条先命中矿格的组合，纯计算、不花步数。</li>
+    </ol>
+  </section>
+
+  <!-- ============ 02 项目结构 ============ -->
+  <section id="s2">
+    <div class="head"><div class="no">02</div><h2>项目结构</h2><div class="rule"></div></div>
+    <div class="card">
+<pre><code>B/
+├── agent/
+│   ├── exp-craft/
+│   │   ├── agent.py           主程序：目标循环 + 技能库 + 状态机（提交包核心）
+│   │   ├── tree_stage.py      树阶段三模块：建图找树 / 靠近瞄准 / 砍树
+│   │   ├── config.json        调用上限、输出长度等运行配置
+│   │   └── scenes-*.json      实验场景（种子、步数上限、预设背包、目标物品）
+│   └── agent.py               最小示例（跑通闭环用）
+├── probes/                    54 个零成本自检脚本（假世界驱动状态机）
+├── docs/                      技术报告正文、实验台账、参数速查、阶段交接
+├── submit/                    提交材料（本页 + 技术报告 PDF）
+├── wujie-world-starter/       官方智能体开发包（镜像入口与评测适配器）
+└── run/                       跑局产物（不入库）</code></pre>
+      <p class="note">正式提交的 ZIP 只需三个文件：<code>agent.py</code>、<code>config.json</code>、<code>tree_stage.py</code>，压缩后远小于 20 MiB 限制。</p>
+    </div>
+  </section>
+
+  <!-- ============ 03 运行方式 ============ -->
+  <section id="s3">
+    <div class="head"><div class="no">03</div><h2>运行方式</h2><div class="rule"></div></div>
+
+    <p>平台侧按官方流程直接运行提交包：镜像 <code>streetartist/uestc-minecraft-controller</code>，
+    把开发包目录挂到容器 <code>/workspace</code>，由框架拉起环境并在容器内注入模型令牌。<b>选手代码不含任何密钥</b>。</p>
+
+    <h3 style="font-size:15px;margin:26px 0 0;color:var(--blue)">本地跑一局（与平台同一条链路）</h3>
+<pre><code># 1）打包（根目录放 agent.py / config.json / tree_stage.py）
+Compress-Archive -Path agent\exp-craft\agent.py,agent\exp-craft\config.json,agent\exp-craft\tree_stage.py `
+  -DestinationPath run\agent.zip -Force
+
+# 2）跑一局：官方镜像 + 官方练习入口
+docker run --rm --mount "type=bind,source=&lt;开发包目录&gt;,target=/workspace" `
+  -e PYTHONPATH=/workspace -e UESTC_MODEL_API_URL=&lt;网关&gt; `
+  -e UESTC_MODEL_API_KEY=&lt;令牌&gt; -e UESTC_MODEL_NAME=deepseek-flash `
+  --entrypoint xvfb-run streetartist/uestc-minecraft-controller `
+  --package /workspace/run/agent.zip --scenes /workspace/agent/exp-craft/scenes-full-iron.json `
+  --output /workspace/run/out</code></pre>
+
+    <h3 style="font-size:15px;margin:26px 0 0;color:var(--blue)">产物与怎么看</h3>
+    <table>
+      <tr><th style="width:34%">文件</th><th>内容</th></tr>
+      <tr><td><code>out/world-xxxx/result.json</code></td><td>里程碑、deaths、invalid_actions、Token 与耗时</td></tr>
+      <tr><td><code>out/world-xxxx/evidence/steps.jsonl</code></td><td>逐步动作与观测，用来复盘失败</td></tr>
+      <tr><td><code>out/world-xxxx/review.html</code>、<code>replay.mp4</code></td><td>可视化回放</td></tr>
+    </table>
+
+    <h3 style="font-size:15px;margin:26px 0 0;color:var(--blue)">改代码后先跑自检（0 成本）</h3>
+<pre><code>Get-ChildItem probes\selfcheck_*.py | ForEach-Object {
+  &amp; ".venv\Scripts\python.exe" $_.FullName *&gt; $null; "$($_.Name) exit=$LASTEXITCODE"
+}</code></pre>
+    <p class="note">当前 44/54 通过；未通过的 10 个里有引用已改名属性与旧断言的脚本，属已知旧账，不影响主链路。</p>
+  </section>
+
+  <!-- ============ 04 依赖 ============ -->
+  <section id="s4">
+    <div class="head"><div class="no">04</div><h2>依赖</h2><div class="rule"></div></div>
+    <table>
+      <tr><th style="width:28%">依赖</th><th>用途与说明</th></tr>
+      <tr><td>Docker + 官方镜像</td><td><code>streetartist/uestc-minecraft-controller</code>，内含 MineDojo / Malmo 与 Xvfb，官方指定路线</td></tr>
+      <tr><td>官方智能体开发包</td><td>镜像入口、评测适配器、公开练习场景（<code>wujie-world-starter/</code>）</td></tr>
+      <tr><td>赛事指定模型 API</td><td><code>deepseek-flash</code>；平台注入临时令牌，正文与思考量都计入单局 5M Token</td></tr>
+      <tr><td>Python 3（镜像内）</td><td>仅标准库；本地实验额外用 <code>requests</code>、<code>python-dotenv</code>（不进入容器）</td></tr>
+      <tr><td>宿主环境</td><td>Windows + Docker Desktop（WSL2 后端）；4 CPU / 2 GiB / 无 GPU 即可，无需任何训练</td></tr>
+    </table>
+  </section>
+
+  <!-- ============ 05 第三方引用 ============ -->
+  <section id="s5">
+    <div class="head"><div class="no">05</div><h2>第三方引用</h2><div class="rule"></div></div>
+    <table>
+      <tr><th style="width:28%">来源</th><th>如何使用</th></tr>
+      <tr><td>MineDojo（Fan et al., NeurIPS 2022）</td><td>本题环境的来源；只使用官方镜像内已封装的部分，未改动环境本体</td></tr>
+      <tr><td>Malmo 平台</td><td>通过镜像内源码确认「工作台可用性」「放置落点」「熔炼」等机制口径，用于设计校验，未改动其代码</td></tr>
+      <tr><td>官方赛题与计分规则</td><td>里程碑、评分公式、资源与步数限制均以官方原文为准</td></tr>
+      <tr><td>Voyager / ReAct（论文）</td><td>借鉴「技能库 + 失败反馈」的总体思路，未使用其代码</td></tr>
+      <tr><td>Minecraft Wiki（铁矿生成分布）</td><td>用于确定下矿深度区间（pre-1.17：铁矿 y 0–64 均匀分布）</td></tr>
+    </table>
+    <p class="note">代码、参数与实验数据均为本队自行实现与实测；未使用任何第三方竞赛代码或隐藏测试信息。</p>
+  </section>
+
+  <footer>
+    2026「无界杯」UESTC AI 挑战赛　·　世界探索智能体赛道（WJ-OW-001）　|　队名 Meowta　|　2026 年 12 月 5 日<br>
+    完整技术报告（中文，含实验数据与失败分析）：见提交材料中的《技术报告 PDF》。
+  </footer>
+
+</div>
+</body>
+</html>

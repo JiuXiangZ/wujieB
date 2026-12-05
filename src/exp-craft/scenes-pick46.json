@@ -1,0 +1,17 @@
+[
+  {
+    "id": "pick46",
+    "label": "900 步自然结束：看多次砍树与拾取（回放完整）· seed 46",
+    "task_id": "open-ended",
+    "world_seed": 46,
+    "max_steps": 900,
+    "goals": ["wooden_pickaxe"],
+    "objective_labels": ["木镐"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 46,
+    "mode": "tutorial"
+  }
+]

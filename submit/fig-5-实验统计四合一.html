@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8">
+<style>*{margin:0;padding:0;box-sizing:border-box}body{background:#fff;font-family:"Microsoft YaHei","Segoe UI",sans-serif}.sheet{width:920px}</style>
+</head>
+<body>
+<div class="sheet"><svg id="fig" width="920" height="660" viewBox="0 0 920 660"></svg></div>
+<script>
+const NS="http://www.w3.org/2000/svg";
+const svg=document.getElementById("fig");
+const mk=(n,a)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);return e;};
+const el=(n,a)=>svg.appendChild(mk(n,a));
+const txt=(x,y,s,size,fill,anchor,weight)=>{const t=el("text",{x,y,"font-size":size,fill,"text-anchor":anchor||"start","font-weight":weight||400});t.textContent=s;return t;};
+const BLUE="#1f4e79",ACC="#c2410c",GREY="#8fa3b5",GRID="#e6edf3";
+
+/* 通用柱状小区 */
+function cell(o){
+  const {x,y,w,h,title,sub,data,max,unit,fmt} = o;
+  txt(x+w/2,y-22,title,12.5,"#123b5c","middle",700);
+  if(sub) txt(x+w/2,y-6,sub,10,GREY,"middle");
+  const X0=x+46,X1=x+w-6,Y0=y+14,Y1=y+h;
+  const yv=v=>Y1-v/max*(Y1-Y0);
+  const ticks=o.ticks||[0,max/2,max];
+  ticks.forEach(t=>{
+    el("line",{x1:X0,y1:yv(t),x2:X1,y2:yv(t),stroke:GRID});
+    txt(X0-8,yv(t)+3.5,unit?String(Math.round(t)):t,9.5,GREY,"end");
+  });
+  el("line",{x1:X0,y1:Y1,x2:X1,y2:Y1,stroke:"#9fb0be","stroke-width":1.2});
+  el("line",{x1:X0,y1:Y0-4,x2:X0,y2:Y1,stroke:"#9fb0be","stroke-width":1.2});
+  const step=(X1-X0)/data.length,BW=Math.min(46,step*0.52);
+  data.forEach(([name,v,hot,note],i)=>{
+    const cx=X0+step*(i+0.5);
+    const top=yv(Math.max(v,max*0.008));
+    el("rect",{x:cx-BW/2,y:top,width:BW,height:Y1-top,fill:hot?ACC:"#9dbfda"});
+    txt(cx,top-7,unit?fmt(v)+"%":String(v),10.5,hot?ACC:"#33475b","middle",700);
+    txt(cx,Y1+15,name,9.5,hot?ACC:"#33475b","middle",700);
+    if(note) txt(cx,Y1+29,note,9,GREY,"middle");
+  });
+}
+
+/* A 树阶段 */
+cell({x:40,y:70,w:400,h:180,title:"① 树阶段：按代码版本",data:[
+  ["旧版批量",22.2,false,"135 局"],
+  ["旧版回归",0,false,"2 局"],
+  ["新版",90.0,true,"10 局"]
+],max:100,unit:true,fmt:v=>v.toFixed(0),ticks:[0,50,100]});
+txt(60,296,"科技树：原木 log 51.8% → 100%，木板 wood 21.9% → 90.0%",9.5,GREY);
+
+/* B 矿阶段 */
+cell({x:480,y:70,w:400,h:180,title:"② 矿阶段：各子阶段达成率",data:[
+  ["石器档",12.5,false,"8 局"],
+  ["下挖+台",33.3,false,"3 局"],
+  ["矿道矿脉",16.2,true,"37 局"],
+  ["熔炼支线",10.0,false,"30 局"]
+],max:50,unit:true,fmt:v=>v.toFixed(1),ticks:[0,25,50]});
+
+/* C 全链路 */
+cell({x:40,y:410,w:400,h:180,title:"③ 全链路：空背包 → 铁镐",data:[
+  ["v1",0,false,"0/15"],
+  ["v2",42.9,true,"3/7"],
+  ["v3",36.4,false,"4/11"]
+],max:100,unit:true,fmt:v=>v.toFixed(1),ticks:[0,50,100]});
+
+/* D 结果分布 */
+cell({x:480,y:410,w:400,h:180,title:"④ 结果分布：315 局最终停点",data:[
+  ["铁镐",8,true],["铁锭",1,false],["铁矿",5,false],["石镐",2,false],
+  ["木制",45,false],["零里程碑",162,false],["作废",50,false],["其它",42,false]
+],max:170,unit:false,fmt:v=>v,ticks:[0,85,170]});
+txt(500,634,"另有 35 局缺 result.json（运行中断），不计入。",9.5,GREY);
+</script>
+</body></html>

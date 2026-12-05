@@ -1,0 +1,22 @@
+[WALK] step=0 开局转 180° 避开水
+[WALK] step=6 受阻 3 步 | 准心=grass_block d=0.30000001192092896
+[WALK] step=6 -> B 类（贴住高障碍）
+[WALK] step=6 原地转 90°（不后退）
+[WALK] step=12 受阻 3 步 | 准心=grass_block d=1.2999999523162842
+[WALK] step=12 -> A 类（矮障碍），试跳
+[WALK] step=20 A 类脱困成功 y=+1.02
+[WALK] step=27 受阻 3 步 | 准心=grass_block d=1.2999999523162842
+[WALK] step=27 -> A 类（矮障碍），试跳
+[WALK] step=35 A 类脱困成功 y=+1.02
+[WALK] step=42 受阻 3 步 | 准心=grass_block d=1.2999999523162842
+[WALK] step=42 -> A 类（矮障碍），试跳
+[WALK] step=50 A 类脱困成功 y=+1.02
+[WALK] step=57 受阻 3 步 | 准心=dirt d=1.2999999523162842
+[WALK] step=57 -> A 类（矮障碍），试跳
+[WALK] step=65 A 类脱困成功 y=+1.02
+[WALK] step=72 受阻 3 步 | 准心=grass_block d=0.30000001192092896
+[WALK] step=72 -> B 类（贴住高障碍）
+[WALK] step=72 原地转 90°（不后退）
+[WALK] step=277 受阻 3 步 | 准心=water d=0.30000001192092896
+[WALK] step=277 -> B 类（贴住高障碍）
+[WALK] step=277 原地转 90°（不后退）

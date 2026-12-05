@@ -1,0 +1,17 @@
+[
+  {
+    "id": "log46",
+    "label": "只为看视频：seed 46、拿到 1 根原木就结束（自然结束才有完整回放）",
+    "task_id": "open-ended",
+    "world_seed": 46,
+    "max_steps": 1500,
+    "goals": ["log"],
+    "objective_labels": ["原木"],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 46,
+    "mode": "tutorial"
+  }
+]

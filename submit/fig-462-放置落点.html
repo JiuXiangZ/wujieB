@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:980px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="980" height="520" viewBox="0 0 980 520"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#1f4e79", ACC = "#c2410c", GREEN = "#12855b", GREY = "#8fa3b5";
+const rad = d => d * Math.PI / 180;
+
+/* ================= 左：落点 = 命中格 + 面法线 ================= */
+txt(40, 44, "① 放置落点：命中格 + 面法线", 15, "#123b5c", "start", 700);
+
+/* 等距小方块：目标格 */
+const ox = 250, oy = 300, A = 62, B = 31, C = 62;
+const P = (x, y, z) => [ox + (x - y) * A, oy + (x + y) * B - z * C];
+const topF = [P(0, 0, 1), P(1, 0, 1), P(1, 1, 1), P(0, 1, 1)];
+const leftF = [P(0, 1, 1), P(1, 1, 1), P(1, 1, 0), P(0, 1, 0)];
+const rightF = [P(1, 1, 1), P(1, 0, 1), P(1, 0, 0), P(1, 1, 0)];
+el("polygon", { points: topF.map(q => q.join(",")).join(" "), fill: "#eef3f8", stroke: "#9fb0be" });
+el("polygon", { points: leftF.map(q => q.join(",")).join(" "), fill: "#dbe7f0", stroke: "#9fb0be" });
+el("polygon", { points: rightF.map(q => q.join(",")).join(" "), fill: "#cfdde9", stroke: "#9fb0be" });
+txt(P(0.55, 0.55, 1.5)[0], P(0.55, 0.55, 1.5)[1], "目标格 T", 12, BLUE, "middle", 700);
+
+/* 命中面（对着人的那一面）与法线 */
+const f0 = P(0, 1, 1), f1 = P(0, 1, 0);
+const midFace = [(f0[0] + f1[0]) / 2, (f0[1] + f1[1]) / 2];
+el("line", { x1: f0[0], y1: f0[1], x2: f1[0], y2: f1[1], stroke: ACC, "stroke-width": 3 });
+/* 法线（朝人的方向） */
+el("line", { x1: midFace[0], y1: midFace[1], x2: midFace[0] - 96, y2: midFace[1] + 26, stroke: ACC, "stroke-width": 2 });
+el("polygon", { points: `${midFace[0] - 96},${midFace[1] + 26} ${midFace[0] - 84},${midFace[1] + 24} ${midFace[0] - 88},${midFace[1] + 36}`, fill: ACC });
+txt(midFace[0] - 100, midFace[1] + 12, "法线 n", 12, ACC, "end", 700);
+txt(midFace[0] - 100, midFace[1] + 30, "（朝人那一面）", 11, "#a3301c", "end");
+
+/* 命中格与公式 */
+txt(40, 420, "落点 = 命中格 H + 命中面法线 n，只有算出来正好等于目标格 T 才发动作。", 12, "#33475b");
+txt(40, 444, "客户端算完直接落方块、不校验支撑——所以面序必须按“人 → 目标格”的方向定。", 12, "#33475b");
+txt(40, 476, "六种地形对拍：旧做法两次静默放偏，新做法零次。", 12, GREEN, "start", 700);
+
+/* ================= 右：环境认不认台子 ================= */
+txt(520, 44, "② 环境认不认这张台子，是另一件事", 15, "#123b5c", "start", 700);
+
+/* 视野锥（俯视） */
+const cx = 690, cy = 200, R = 130;
+el("circle", { cx, cy, r: R, fill: "none", stroke: "#c9d6e2", "stroke-dasharray": "5 4" });
+el("path", {
+  d: `M${cx},${cy} L${cx + R * Math.cos(rad(-35))},${cy + R * Math.sin(rad(-35))} A${R},${R} 0 0 1 ${cx + R * Math.cos(rad(35))},${cy + R * Math.sin(rad(35))} Z`,
+  fill: "#cfe6d8", "fill-opacity": 0.6
+});
+el("circle", { cx, cy, r: 6, fill: BLUE });
+txt(cx, cy + 24, "人", 11, BLUE, "middle", 700);
+txt(cx + R * 0.55, cy - 58, "水平 ±35°", 11.5, "#12472f", "start", 700);
+txt(cx, cy + R + 22, "≤ 5 格", 11.5, GREY, "middle", 700);
+
+/* 台子在锥内 */
+el("rect", { x: cx + 74, y: cy - 10, width: 20, height: 20, fill: ACC });
+txt(cx + 104, cy - 2, "台子", 11.5, ACC, "start", 700);
+
+/* 侧视的垂直角 */
+const sx = 860, sy = 176;
+el("line", { x1: sx, y1: sy, x2: sx, y2: sy + 116, stroke: BLUE, "stroke-width": 3 });
+el("circle", { cx: sx, cy: sy + 4, r: 5, fill: BLUE });
+txt(sx - 10, sy + 10, "人", 11, BLUE, "end", 700);
+el("line", { x1: sx + 6, y1: sy + 8, x2: sx + 96, y2: sy + 8 - 24, stroke: "#c9d6e2", "stroke-dasharray": "5 4" });
+el("line", { x1: sx + 6, y1: sy + 8, x2: sx + 96, y2: sy + 8 + 24, stroke: "#c9d6e2", "stroke-dasharray": "5 4" });
+el("line", { x1: sx + 6, y1: sy + 8, x2: sx + 96, y2: sy + 8, stroke: "#94a3b8" });
+el("rect", { x: sx + 96, y: sy + 2, width: 16, height: 16, fill: ACC });
+txt(sx + 46, sy - 14, "±21.9°", 11.5, "#5b6b7c", "middle", 700);
+txt(sx, sy + 146, "侧视：垂直视野", 11, GREY, "middle");
+
+txt(520, 400, "两件事分开验证：", 12, BLUE, "start", 700);
+txt(520, 424, "· 物品从背包消失 —— 只说明方块放出去了；", 12, "#33475b");
+txt(520, 446, "· 环境认不认 —— 距离 ≤5 格且在视野 ±35° / ±21.9° 内，", 12, "#33475b");
+txt(520, 468, "  所以合成前必须先把准心摆到台子上。", 12, "#33475b");
+</script>
+</body>
+</html>

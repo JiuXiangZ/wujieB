@@ -1,0 +1,1 @@
+{"model": {"name": "deepseek-chat", "api_url": "http://127.0.0.1:35041/v1/chat/completions", "api_key": "Pcq6kdDVxVZoYU3BwhrxLs5AXuBUaIEmWUc-WjVnqIw"}, "agent": {"max_output_tokens": 64, "max_asks": 0, "max_calls": 0}}

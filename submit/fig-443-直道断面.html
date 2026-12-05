@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:900px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="900" height="520" viewBox="0 0 900 520"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#5b93c2", ACC = "#c2410c", GREY = "#8fa3b5", GRID = "#e6edf3";
+
+/* 画布坐标 */
+const X0 = 110, X1 = 830, Y0 = 84, Y1 = 430, VMAX = 15000;
+const yv = v => Y1 - v / VMAX * (Y1 - Y0);
+
+txt(110, 52, "覆盖 1000 个新格所需的步数", 16, "#123b5c", "start", 700);
+
+/* 纵轴刻度与网格 */
+[0, 3000, 6000, 9000, 12000, 15000].forEach(v => {
+  el("line", { x1: X0, y1: yv(v), x2: X1, y2: yv(v), stroke: GRID, "stroke-width": 1 });
+  txt(X0 - 12, yv(v) + 4, v.toLocaleString(), 11.5, GREY, "end");
+});
+/* 轴 */
+el("line", { x1: X0, y1: Y1, x2: X1, y2: Y1, stroke: "#9fb0be", "stroke-width": 1.4 });
+el("line", { x1: X0, y1: Y0 - 10, x2: X0, y2: Y1, stroke: "#9fb0be", "stroke-width": 1.4 });
+txt(X0 - 52, Y0 - 16, "步数", 12, GREY, "start", 700);
+
+/* 三组柱 */
+const data = [
+  { name: "一条直道", sub: "本文采用", v: 12462, chosen: true },
+  { name: "鱼骨状", sub: "正常游玩常用", v: 13340, chosen: false },
+  { name: "十字状", sub: "分支最多", v: 14200, chosen: false }
+];
+const step = (X1 - X0) / data.length, BW = 84;
+data.forEach((d, i) => {
+  const cx = X0 + step * (i + 0.5);
+  el("rect", {
+    x: cx - BW / 2, y: yv(d.v), width: BW, height: Y1 - yv(d.v),
+    fill: d.chosen ? ACC : BLUE
+  });
+  txt(cx, yv(d.v) - 10, d.v.toLocaleString(), 13, d.chosen ? ACC : "#33475b", "middle", 700);
+  txt(cx, Y1 + 24, d.name, 13, d.chosen ? ACC : "#33475b", "middle", 700);
+  txt(cx, Y1 + 44, d.sub, 11.5, GREY, "middle");
+});
+
+/* 说明 */
+txt(X0, 496, "每走一格，七个读数带来的新信息固定在 7 格上下、与方向无关；开分支只把同样的覆盖走得更绕。", 11.5, GREY);
+</script>
+</body>
+</html>

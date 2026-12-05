@@ -1,0 +1,116 @@
+[
+  {
+    "id": "full-iron-41",
+    "label": "多 seed 全流程 · seed 41（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 41,
+    "max_steps": 24000,
+    "goals": [
+      "iron_pickaxe"
+    ],
+    "objective_labels": [
+      "合成出铁镐（全流程终点）"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 41,
+    "mode": "tutorial"
+  },
+  {
+    "id": "full-iron-42",
+    "label": "多 seed 全流程 · seed 42（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 42,
+    "max_steps": 24000,
+    "goals": [
+      "iron_pickaxe"
+    ],
+    "objective_labels": [
+      "合成出铁镐（全流程终点）"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 42,
+    "mode": "tutorial"
+  },
+  {
+    "id": "full-iron-43",
+    "label": "多 seed 全流程 · seed 43（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 43,
+    "max_steps": 24000,
+    "goals": [
+      "iron_pickaxe"
+    ],
+    "objective_labels": [
+      "合成出铁镐（全流程终点）"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 43,
+    "mode": "tutorial"
+  },
+  {
+    "id": "full-iron-44",
+    "label": "多 seed 全流程 · seed 44（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 44,
+    "max_steps": 24000,
+    "goals": [
+      "iron_pickaxe"
+    ],
+    "objective_labels": [
+      "合成出铁镐（全流程终点）"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 44,
+    "mode": "tutorial"
+  },
+  {
+    "id": "full-iron-47",
+    "label": "多 seed 全流程 · seed 47（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 47,
+    "max_steps": 24000,
+    "goals": [
+      "iron_pickaxe"
+    ],
+    "objective_labels": [
+      "合成出铁镐（全流程终点）"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 47,
+    "mode": "tutorial"
+  },
+  {
+    "id": "full-iron-48",
+    "label": "多 seed 全流程 · seed 48（本地 24000 步口径）",
+    "task_id": "open-ended",
+    "world_seed": 48,
+    "max_steps": 24000,
+    "goals": [
+      "iron_pickaxe"
+    ],
+    "objective_labels": [
+      "合成出铁镐（全流程终点）"
+    ],
+    "initial_inventory": [],
+    "start_time": 6000,
+    "allow_time_passage": false,
+    "allow_mob_spawn": false,
+    "env_seed": 48,
+    "mode": "tutorial"
+  }
+]

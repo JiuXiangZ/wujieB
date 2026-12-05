@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:1600px; padding:26px 0 8px 0; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg width="1600" height="1080" viewBox="0 0 1600 1080">
+  <defs>
+    <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fdfeff"/><stop offset="100%" stop-color="#e9f2fa"/>
+    </linearGradient>
+    <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fffcf9"/><stop offset="100%" stop-color="#f8ddc8"/>
+    </linearGradient>
+    <linearGradient id="g3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f2f8fd"/><stop offset="100%" stop-color="#d2e3f2"/>
+    </linearGradient>
+    <linearGradient id="g4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e8f2fb"/><stop offset="100%" stop-color="#bcd3e9"/>
+    </linearGradient>
+    <linearGradient id="g5" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#dcebf8"/><stop offset="100%" stop-color="#a7c3dd"/>
+    </linearGradient>
+    <marker id="a1" markerWidth="7" markerHeight="7" refX="4.5" refY="3.5" orient="auto">
+      <path d="M0,0.4 L5.5,3.5 L0,6.6 Z" fill="#1f4e79"/>
+    </marker>
+    <marker id="a2" markerWidth="7" markerHeight="7" refX="4.5" refY="3.5" orient="auto">
+      <path d="M0,0.4 L5.5,3.5 L0,6.6 Z" fill="#a9bccd"/>
+    </marker>
+    <filter id="sh" x="-6%" y="-16%" width="112%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#1f4e79" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <!-- ============ 1 规划层 ============ -->
+  <g>
+    <rect x="222" y="72" width="1160" height="150" rx="20" fill="#dce8f2"/>
+    <rect x="210" y="60" width="1160" height="150" rx="20" fill="url(#g1)" stroke="#b9cde0" filter="url(#sh)"/>
+    <text x="790" y="106" font-size="29" font-weight="700" fill="#1f4e79" text-anchor="middle">规划层</text>
+    <text x="790" y="144" font-size="16.5" fill="#33506e" text-anchor="middle">把依赖图（铁镐←铁锭←铁矿←石镐←木镐←工作台←木板←原木）与当前背包逐项比对，</text>
+    <text x="790" y="172" font-size="16.5" fill="#33506e" text-anchor="middle">得出这一拍唯一该做的子目标并派发给下层技能　·　完全由代码执行，不调用模型</text>
+  </g>
+
+  <line x1="790" y1="214" x2="790" y2="246" stroke="#1f4e79" stroke-width="1.3" stroke-dasharray="2 4" marker-end="url(#a1)"/>
+
+  <!-- ============ 2 感知层 ============ -->
+  <g>
+    <rect x="222" y="266" width="1160" height="150" rx="20" fill="#e9c3a9"/>
+    <rect x="210" y="254" width="1160" height="150" rx="20" fill="url(#g2)" stroke="#e08e63" stroke-width="1.6" filter="url(#sh)"/>
+    <text x="790" y="300" font-size="29" font-weight="700" fill="#c2410c" text-anchor="middle">感知层</text>
+    <text x="790" y="338" font-size="16.5" fill="#7a4530" text-anchor="middle">地表：让模型看截图，只回答三件事——有没有树、树在哪个绝对方位、画面里偏左偏右与大概多远（唯一调模型处）</text>
+    <text x="790" y="366" font-size="16.5" fill="#7a4530" text-anchor="middle">地下：矿道无光、截图全黑，改为直接读坐标、朝向与准心命中的方块，图像不参与判断</text>
+  </g>
+
+  <line x1="790" y1="408" x2="790" y2="440" stroke="#1f4e79" stroke-width="1.3" stroke-dasharray="2 4" marker-end="url(#a1)"/>
+
+  <!-- ============ 3 执行层 ============ -->
+  <g>
+    <rect x="222" y="460" width="1160" height="150" rx="20" fill="#c9dbeb"/>
+    <rect x="210" y="448" width="1160" height="150" rx="20" fill="url(#g3)" stroke="#b9cde0" filter="url(#sh)"/>
+    <text x="790" y="494" font-size="29" font-weight="700" fill="#1f4e79" text-anchor="middle">执行层</text>
+    <text x="790" y="532" font-size="16.5" fill="#33506e" text-anchor="middle">每个技能是一个独立状态机：两格交界下挖（跨两列站位，挖哪一列都不掉）· 工作台事务（放→3×3 合成→打掉→捡回背包）</text>
+    <text x="790" y="560" font-size="16.5" fill="#33506e" text-anchor="middle">水平矿道（七个读数扫描、逐格核验地板后才前进）· 矿脉跟进（射线穿格选档，挖掉后核对四格）</text>
+  </g>
+
+  <line x1="790" y1="602" x2="790" y2="634" stroke="#1f4e79" stroke-width="1.3" stroke-dasharray="2 4" marker-end="url(#a1)"/>
+
+  <!-- ============ 4 动作层 ============ -->
+  <g>
+    <rect x="222" y="654" width="1160" height="150" rx="20" fill="#b7cee2"/>
+    <rect x="210" y="642" width="1160" height="150" rx="20" fill="url(#g4)" stroke="#b9cde0" filter="url(#sh)"/>
+    <text x="790" y="688" font-size="29" font-weight="700" fill="#1f4e79" text-anchor="middle">动作层</text>
+    <text x="790" y="726" font-size="16.5" fill="#33506e" text-anchor="middle">把技能意图翻译成环境要求的 8 个整数：移动、跳跃、转向、俯仰、攻击、合成、装备、放置</text>
+    <text x="790" y="754" font-size="16.5" fill="#33506e" text-anchor="middle">攻击、合成、装备、放置属于一次性操作，非决策拍必须归零，否则上一拍的动作会一直生效</text>
+  </g>
+
+  <line x1="790" y1="796" x2="790" y2="828" stroke="#1f4e79" stroke-width="1.3" stroke-dasharray="2 4" marker-end="url(#a1)"/>
+
+  <!-- ============ 5 预算层 ============ -->
+  <g>
+    <rect x="222" y="848" width="1160" height="150" rx="20" fill="#b7cee2"/>
+    <rect x="210" y="836" width="1160" height="150" rx="20" fill="url(#g5)" stroke="#b9cde0" filter="url(#sh)"/>
+    <text x="790" y="882" font-size="29" font-weight="700" fill="#1f4e79" text-anchor="middle">预算层</text>
+    <text x="790" y="920" font-size="16.5" fill="#33506e" text-anchor="middle">单局模型调用上限 300 次、树阶段另设提问上限；每段流程按步数计硬预算（如拆台段 240 步）</text>
+    <text x="790" y="948" font-size="16.5" fill="#33506e" text-anchor="middle">解析失败不重试、直接转本地兜底——已交付的回复照扣 Token，重试是双输</text>
+  </g>
+
+  <!-- 左侧：感知为执行提供事实 -->
+  <g stroke="#d9a887" stroke-width="1.2" fill="none" stroke-dasharray="3 5">
+    <path d="M196,332 L152,332 L152,522 L196,522"/>
+  </g>
+  <text x="140" y="430" font-size="15" fill="#c2410c" text-anchor="middle" transform="rotate(-90 140 430)">感知为执行提供事实</text>
+
+  <!-- 右侧：每拍回路 -->
+  <g stroke="#a9bccd" stroke-width="1.2" fill="none" stroke-dasharray="3 5">
+    <path d="M1404,894 L1452,894 L1452,119 L1406,119" marker-end="url(#a2)"/>
+  </g>
+  <text x="1470" y="640" font-size="15" fill="#8fa3b5" text-anchor="middle" transform="rotate(-90 1470 640)">每一拍回到规划层重算子目标</text>
+
+  <text x="210" y="1044" font-size="15" fill="#a9bccd">实线细箭头＝上层输出交给下层；侧面虚线＝支撑关系与每拍回路。</text>
+</svg>
+</div>
+</body>
+</html>

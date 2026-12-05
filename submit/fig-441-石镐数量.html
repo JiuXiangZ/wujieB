@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:1280px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="1280" height="800" viewBox="0 0 1280 800"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#1f4e79", ACC = "#c2410c", GREY = "#8fa3b5", LINE = "#e6edf3";
+
+/* ================= 左：石镐数量 → 期望总分 ================= */
+const L = { x0: 90, x1: 560, y0: 120, y1: 620 };
+const lx = n => L.x0 + (n - 5) / (10 - 5) * (L.x1 - L.x0);
+const ly = s => L.y1 - (s - 20.2) / (21.2 - 20.2) * (L.y1 - L.y0);
+
+txt(90, 74, "① 石镐数量 → 期望总分", 16, "#123b5c", "start", 700);
+txt(90, 96, "多一把镐就多挖 65.5 格，但也要多挖圆石、多合成", 12, "#8fa3b5");
+
+/* 网格与轴 */
+[20.2, 20.4, 20.6, 20.8, 21.0, 21.2].forEach(v => {
+  el("line", { x1: L.x0, y1: ly(v), x2: L.x1, y2: ly(v), stroke: LINE });
+  txt(L.x0 - 10, ly(v) + 4, v.toFixed(1), 11.5, GREY, "end");
+});
+el("line", { x1: L.x0, y1: L.y1, x2: L.x1, y2: L.y1, stroke: "#8fa3b5", "stroke-width": 1.2 });
+el("line", { x1: L.x0, y1: L.y0, x2: L.x0, y2: L.y1, stroke: "#8fa3b5", "stroke-width": 1.2 });
+[6, 7, 8, 10].forEach(n => txt(lx(n), L.y1 + 22, String(n), 12.5, "#33475b", "middle", 700));
+txt((L.x0 + L.x1) / 2, L.y1 + 46, "石镐数量（把）", 12, GREY, "middle");
+txt(L.x0 + 6, L.y0 + 16, "期望总分", 12, GREY, "start", 700);
+
+/* 曲线 */
+const pts = [[6, 21.05], [7, 21.04], [8, 20.88], [10, 20.38]];
+el("polyline", {
+  points: pts.map(([n, s]) => `${lx(n)},${ly(s)}`).join(" "),
+  fill: "none", stroke: BLUE, "stroke-width": 2.8
+});
+pts.forEach(([n, s]) => {
+  const chosen = n === 7;
+  el("circle", { cx: lx(n), cy: ly(s), r: chosen ? 8 : 5.5, fill: chosen ? ACC : "#ffffff", stroke: chosen ? ACC : BLUE, "stroke-width": 3 });
+  txt(lx(n), ly(s) - (chosen ? 18 : 14), s.toFixed(2), 12.5, chosen ? ACC : "#33475b", "middle", 700);
+});
+/* 7 把高亮 */
+el("line", { x1: lx(7), y1: ly(21.04), x2: lx(7), y2: L.y1, stroke: ACC, "stroke-width": 1.4, "stroke-dasharray": "5 4" });
+txt(lx(7) + 10, ly(20.9) + 26, "本文取 7 把", 12.5, ACC, "start", 700);
+
+/* ================= 右：可挖格数 → 撞见一窝概率 ================= */
+const R = { x0: 700, x1: 1200, y0: 120, y1: 620 };
+const rx = L2 => R.x0 + L2 / 600 * (R.x1 - R.x0);
+const ry = p => R.y1 - p / 100 * (R.y1 - R.y0);
+const prob = L2 => 100 * (1 - Math.exp(-0.006677 * L2));
+
+txt(700, 74, "② 可挖格数 → 至少撞见一窝的概率", 16, "#123b5c", "start", 700);
+txt(700, 96, "每走一格新扫 7 格，按 0.95 窝/千格算", 12, "#8fa3b5");
+
+[0, 25, 50, 75, 100].forEach(p => {
+  el("line", { x1: R.x0, y1: ry(p), x2: R.x1, y2: ry(p), stroke: LINE });
+  txt(R.x0 - 10, ry(p) + 4, p + "%", 11.5, GREY, "end");
+});
+el("line", { x1: R.x0, y1: R.y1, x2: R.x1, y2: R.y1, stroke: "#8fa3b5", "stroke-width": 1.2 });
+el("line", { x1: R.x0, y1: R.y0, x2: R.x0, y2: R.y1, stroke: "#8fa3b5", "stroke-width": 1.2 });
+[0, 200, 400, 600].forEach(v => txt(rx(v), R.y1 + 22, String(v), 12.5, "#33475b", "middle", 700));
+txt((R.x0 + R.x1) / 2, R.y1 + 46, "可挖格数（格）", 12, GREY, "middle");
+
+/* 90% 门槛线 */
+el("line", { x1: R.x0, y1: ry(90), x2: R.x1, y2: ry(90), stroke: ACC, "stroke-width": 1.2, "stroke-dasharray": "6 5" });
+txt(R.x0 + 8, ry(90) - 8, "90% 门槛：346 格", 11.5, ACC, "start", 700);
+
+/* 曲线 */
+let d = "";
+for (let v = 0; v <= 600; v += 10) d += `${v === 0 ? "M" : "L"}${rx(v)},${ry(prob(v))} `;
+el("path", { d, fill: "none", stroke: BLUE, "stroke-width": 2.8 });
+
+/* 三个标点 */
+[[346, "5.3 把", 90.0, false], [458, "7 把", 95.3, true], [524, "8 把", 96.9, false]].forEach(([v, name, p, chosen]) => {
+  el("line", { x1: rx(v), y1: ry(p), x2: rx(v), y2: R.y1, stroke: chosen ? ACC : "#c9d6e2", "stroke-width": chosen ? 1.5 : 1.1, "stroke-dasharray": chosen ? "5 4" : "3 4" });
+  el("circle", { cx: rx(v), cy: ry(p), r: chosen ? 7 : 4.5, fill: chosen ? ACC : "#ffffff", stroke: chosen ? ACC : BLUE, "stroke-width": 2.6 });
+  const pos = v === 346 ? [rx(v) - 10, ry(p) + 24, "end"]
+    : v === 458 ? [rx(v) + 12, ry(p) - 16, "start"]
+    : [rx(v) + 8, ry(p) + 26, "start"];
+  txt(pos[0], pos[1], `${name}·${p.toFixed(1)}%`, 11.5, chosen ? ACC : "#33475b", pos[2], 700);
+});
+
+/* ================= 底部结论条 ================= */
+el("rect", { x: 90, y: 686, width: 1110, height: 74, rx: 10, fill: "#fbfcfd", stroke: "#dbe5ee" });
+txt(112, 716, "一把石镐 131 点耐久 ÷ 2.0 点/格 = 65.5 格；7 把 = 458 格，撞见一窝 95.3%；九成把握只要 5.3 把（346 格）。", 12.5, "#33475b");
+txt(112, 740, "再加到 8 把，概率只多 1.6 个百分点，却要多挖 6 块圆石、多合成一次，期望分反而从 21.04 掉到 20.88——所以停在 7 把。", 12.5, "#33475b");
+</script>
+</body>
+</html>

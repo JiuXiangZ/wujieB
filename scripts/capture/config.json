@@ -1,0 +1,12 @@
+{
+  "model": {
+    "name": "placeholder-no-model-call",
+    "api_url": "http://127.0.0.1:9/none",
+    "api_key": "placeholder"
+  },
+  "agent": {
+    "max_output_tokens": 64,
+    "max_asks": 0,
+    "max_calls": 0
+  }
+}

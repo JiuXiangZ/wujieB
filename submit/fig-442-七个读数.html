@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:900px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="900" height="470" viewBox="0 0 900 470"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#1f4e79", GREY = "#8fa3b5";
+
+/* 标题 */
+txt(52, 52, "为什么“左下 / 右下”两个读数要低头 60°", 16, "#123b5c", "start", 700);
+txt(52, 76, "一格宽矿道侧视图：本列两格 + 邻列两格", 12, GREY);
+
+/* 侧视小图 */
+const ox = 80, oy = 130, cell = 62;
+txt(ox + cell / 2, oy - 12, "本列", 11.5, GREY, "middle");
+txt(ox + cell * 1.5, oy - 12, "邻列", 11.5, GREY, "middle");
+/* 三层：头格 / 脚格 / 地板 */
+["头格", "脚格", "地板"].forEach((name, r) => {
+  el("rect", { x: ox, y: oy + r * cell, width: cell, height: cell, fill: "#eef3f8", stroke: "#9fb0be" });
+  el("rect", { x: ox + cell, y: oy + r * cell, width: cell, height: cell, fill: "#ffffff", stroke: "#9fb0be" });
+  txt(ox - 12, oy + r * cell + cell / 2 + 4, name, 11.5, GREY, "end");
+});
+
+/* 眼在头格中线 */
+const ey = oy + cell * 0.5;
+el("circle", { cx: ox + 8, cy: ey, r: 5, fill: BLUE });
+txt(ox + 8, ey - 12, "眼 1.62", 11, BLUE, "middle", 700);
+
+/* 60° 射线：水平走过一个格宽，竖直落下 tan60 倍 */
+const dx = cell - 8, dy = Math.tan(60 * Math.PI / 180) * dx;
+const hitX = ox + 8 + dx, hitY = ey + dy;
+const row = Math.max(0, Math.min(2, Math.floor((hitY - oy) / cell)));
+el("rect", { x: ox + cell, y: oy + row * cell, width: cell, height: cell, fill: "#cfe6d8" });
+el("rect", { x: ox + cell, y: oy + row * cell, width: cell, height: cell, fill: "none", stroke: "#9fb0be" });
+el("line", { x1: ox + 8, y1: ey, x2: hitX, y2: hitY, stroke: "#12855b", "stroke-width": 2 });
+el("circle", { cx: hitX, cy: hitY, r: 5, fill: "#12855b" });
+txt(ox + cell * 1.5, oy + row * cell + cell * 0.72, "打到脚层", 12, "#12472f", "middle", 700);
+
+/* 60° 角标 */
+el("path", { d: `M${ox + 8 + 34},${ey} A34,34 0 0 1 ${ox + 8 + 34 * Math.cos(Math.PI / 3)},${ey + 34 * Math.sin(Math.PI / 3)}`, fill: "none", stroke: BLUE, "stroke-width": 1.3 });
+txt(ox + 8 + 46, ey + 26, "60°", 12, BLUE, "start", 700);
+
+/* 右侧说明 */
+const TX = 330;
+txt(TX, 140, "45° 不行，60° 才行", 14, "#a3301c", "start", 700);
+txt(TX, 172, "眼高约 1.62 格，到邻列出面只有 0.45–0.55 格；", 12.5, "#33475b");
+txt(TX, 196, "45° 的射线走到邻列时，高度还停在“平”那一层，", 12.5, "#33475b");
+txt(TX, 220, "读到的只是侧壁，不是脚层那一格。", 12.5, "#33475b");
+txt(TX, 252, "把俯仰压到 60°，射线才落到邻列的脚层格上。", 12.5, "#12855b", "start", 700);
+txt(TX, 292, "旧局实测：低头 45° 打在左邻平层上；", 12, "#c2410c");
+txt(TX, 314, "改成 60° 后读到左邻脚层那一格。", 12, "#c2410c");
+</script>
+</body>
+</html>

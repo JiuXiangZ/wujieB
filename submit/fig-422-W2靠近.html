@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:1600px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="1600" height="1010" viewBox="0 0 1600 1010"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const A = "#1f4e79";
+const down = (x, y1, y2, col) => {
+  const c = col || A;
+  el("line", { x1: x, y1, x2: x, y2: y2 - 8, stroke: c, "stroke-width": 1.5 });
+  el("polygon", { points: `${x},${y2} ${x - 6},${y2 - 10} ${x + 6},${y2 - 10}`, fill: c });
+};
+const left = (x1, x2, y, col) => {
+  const c = col || A;
+  el("line", { x1, y1: y, x2: x2 + 8, y2: y, stroke: c, "stroke-width": 1.5 });
+  el("polygon", { points: `${x2},${y} ${x2 + 10},${y - 6} ${x2 + 10},${y + 6}`, fill: c });
+};
+const right = (x1, x2, y, col) => {
+  const c = col || A;
+  el("line", { x1, y1: y, x2: x2 - 8, y2: y, stroke: c, "stroke-width": 1.5 });
+  el("polygon", { points: `${x2},${y} ${x2 - 10},${y - 6} ${x2 - 10},${y + 6}`, fill: c });
+};
+const box = (x, y, w, h, title, sub, opt) => {
+  const o = opt || {};
+  el("rect", { x, y, width: w, height: h, rx: 11, fill: o.fill || "#ffffff",
+    stroke: o.stroke || "#b9cde0", "stroke-width": 1.4 });
+  if (sub) {
+    txt(x + w / 2, y + h / 2 - 5, title, 14.5, o.color || "#123b5c", "middle", 700);
+    txt(x + w / 2, y + h / 2 + 15, sub, 12, "#64748b", "middle");
+  } else {
+    txt(x + w / 2, y + h / 2 + 5, title, 14.5, o.color || "#123b5c", "middle", 700);
+  }
+};
+const dia = (cx, cy, w, h, label) => {
+  el("polygon", {
+    points: `${cx},${cy - h / 2} ${cx + w / 2},${cy} ${cx},${cy + h / 2} ${cx - w / 2},${cy}`,
+    fill: "#fdf3ec", stroke: "#e0a184", "stroke-width": 1.5
+  });
+  txt(cx, cy + 5, label, 13.5, "#a3301c", "middle", 700);
+};
+
+/* ================= 三个并列模块的标题条 ================= */
+const band = (x, w, title, sub, color, bg) => {
+  el("rect", { x, y: 62, width: w, height: 62, rx: 12, fill: bg, stroke: color, "stroke-width": 1.6 });
+  txt(x + w / 2, 90, title, 17, color, "middle", 700);
+  txt(x + w / 2, 112, sub, 12.5, "#64748b", "middle");
+};
+band(70, 420, "W1 建图找树", "扇区粗图 + 格级细图", "#1f4e79", "#eef4fa");
+band(600, 470, "W2 靠近与瞄准", "远近两档 + 对准才问模型", "#c2410c", "#fdf3ec");
+band(1190, 340, "C 砍树与拾取", "只砍准心正对的那一格", "#12855b", "#eef7f1");
+right(490, 600, 93, "#c9d6e2");
+right(1070, 1190, 93, "#c9d6e2");
+
+/* ================= 左列：W1 ================= */
+const LX = 280;
+box(70, 170, 420, 96, "开局扫视", "8 个方向 × 2 个俯仰 = 16 个读数");
+down(LX, 266, 306);
+box(70, 306, 420, 96, "扇区粗图", "12 扇区 × 6 半径环，记“查过 / 否决几次”，决定往哪走");
+down(LX, 402, 442);
+box(70, 442, 420, 96, "格级细图", "逐格记类别、候选权重、是否走过，避免重复探同一片");
+down(LX, 538, 578);
+box(70, 578, 420, 86, "产出：可走的绝对方向", "交给 W2 去靠近", { fill: "#f7fafc", stroke: "#c9d6e2" });
+down(LX, 664, 704);
+txt(LX, 726, "扇区全被否决时不归零：失败次数减半，", 12.5, "#94a3b8", "middle");
+txt(LX, 748, "先试最轻的那个方向。", 12.5, "#94a3b8", "middle");
+
+/* ================= 中列：W2 流程图 ================= */
+const MX = 835, BW = 330, BH = 76;
+box(MX - 120, 170, 240, 54, "进入 W2", null, { fill: "#fdf3ec", stroke: "#c2410c", color: "#a3301c" });
+down(MX, 224, 262);
+box(MX - BW / 2, 262, BW, BH, "每走 3 格 → 刷新远近档", "远近档决定这步算“远”还是“近”");
+down(MX, 338, 376);
+dia(MX, 416, 330, 86, "准心已落在树干上？");
+txt(MX - 200, 364, "对准了才向模型提问", 12, "#94a3b8", "start");
+down(MX, 459, 497);
+txt(MX + 10, 484, "是", 12.5, "#1f4e79", "start", 700);
+box(MX - BW / 2, 497, BW, BH, "远档：按方位转向 + 前进", "单次转向 ≤ 30°");
+down(MX, 573, 611);
+dia(MX, 651, 320, 86, "读数 ≤ 2.8 格？");
+down(MX, 694, 732);
+txt(MX + 10, 719, "是", 12.5, "#1f4e79", "start", 700);
+box(MX - BW / 2, 732, BW, BH, "近档：本地摆准心", "不再让模型选动作", { fill: "#eef7f1", stroke: "#7fb08a", color: "#12472f" });
+down(MX, 808, 844);
+box(MX - 120, 844, 240, 54, "交给 C 砍树", null, { fill: "#fdf3ec", stroke: "#c2410c", color: "#a3301c" });
+
+/* 左侧两条“否”回路 */
+left(MX - 165, 700, 416, "#94a3b8");
+txt(748, 404, "否", 12.5, "#94a3b8", "middle", 700);
+box(596, 384, 104, 64, "前进一格", null, { stroke: "#c9d6e2" });
+el("polyline", {
+  points: `596,416 556,416 556,300 ${MX - BW / 2 - 6},300`,
+  fill: "none", stroke: "#94a3b8", "stroke-width": 1.4
+});
+el("polygon", { points: `${MX - BW / 2},300 ${MX - BW / 2 - 10},294 ${MX - BW / 2 - 10},306`, fill: "#94a3b8" });
+
+left(MX - 160, 700, 651, "#94a3b8");
+txt(752, 639, "否", 12.5, "#94a3b8", "middle", 700);
+box(596, 619, 104, 64, "继续前进", null, { stroke: "#c9d6e2" });
+el("polyline", {
+  points: `596,651 540,651 540,300 ${MX - BW / 2 - 22},300`,
+  fill: "none", stroke: "#94a3b8", "stroke-width": 1.4
+});
+
+/* ================= 右列：C ================= */
+const RXc = 1360;
+box(1190, 170, 340, 96, "只看准心那一格", "树干、距离 ≤ 3.5 米、判定为木头");
+down(RXc, 266, 306);
+box(1190, 306, 340, 96, "判“砍掉了”", "必须这一拍人没有移动，否则滑行会误判");
+down(RXc, 402, 442);
+box(1190, 442, 340, 96, "同列往下 → 往上", "本格 → 下方一格（只试一次）→ 上方 → 再往上");
+down(RXc, 538, 578);
+box(1190, 578, 340, 96, "回来捡掉落物", "砍完回到树干那一列，捡了再走");
+down(RXc, 664, 704);
+box(1190, 704, 340, 86, "产出：原木 × 6", "够做木镐、石镐、熔炉与火把", { fill: "#f7fafc", stroke: "#c9d6e2" });
+txt(RXc, 826, "六个原木 = 两棵树，材料账才留得下余量。", 12.5, "#94a3b8", "middle");
+</script>
+</body>
+</html>

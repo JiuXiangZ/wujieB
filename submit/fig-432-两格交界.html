@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:1280px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="1280" height="880" viewBox="0 0 1280 880"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const A = "#1f4e79";
+const down = (x, y1, y2, col) => {
+  const c = col || A;
+  el("line", { x1: x, y1, x2: x, y2: y2 - 7, stroke: c, "stroke-width": 1.5 });
+  el("polygon", { points: `${x},${y2} ${x - 5.5},${y2 - 9} ${x + 5.5},${y2 - 9}`, fill: c });
+};
+const right = (x1, x2, y, col) => {
+  const c = col || A;
+  el("line", { x1, y1: y, x2: x2 - 7, y2: y, stroke: c, "stroke-width": 1.5 });
+  el("polygon", { points: `${x2},${y} ${x2 - 9},${y - 5.5} ${x2 - 9},${y + 5.5}`, fill: c });
+};
+const left = (x1, x2, y, col) => {
+  const c = col || A;
+  el("line", { x1, y1: y, x2: x2 + 7, y2: y, stroke: c, "stroke-width": 1.5 });
+  el("polygon", { points: `${x2},${y} ${x2 + 9},${y - 5.5} ${x2 + 9},${y + 5.5}`, fill: c });
+};
+const box = (x, y, w, h, title, sub, opt) => {
+  const o = opt || {};
+  el("rect", { x, y, width: w, height: h, rx: 10, fill: o.fill || "#ffffff",
+    stroke: o.stroke || "#b9cde0", "stroke-width": 1.4 });
+  if (sub) {
+    txt(x + w / 2, y + h / 2 - 4, title, 13.5, o.color || "#123b5c", "middle", 700);
+    txt(x + w / 2, y + h / 2 + 14, sub, 11, "#64748b", "middle");
+  } else {
+    txt(x + w / 2, y + h / 2 + 5, title, 13.5, o.color || "#123b5c", "middle", 700);
+  }
+};
+const dia = (cx, cy, w, h, label) => {
+  el("polygon", {
+    points: `${cx},${cy - h / 2} ${cx + w / 2},${cy} ${cx},${cy + h / 2} ${cx - w / 2},${cy}`,
+    fill: "#fdf3ec", stroke: "#e0a184", "stroke-width": 1.5
+  });
+  txt(cx, cy + 5, label, 12.5, "#a3301c", "middle", 700);
+};
+
+/* ---------- 版面参数（横向收紧） ---------- */
+const MX = 470;              // 主干中心
+const BW = 330, BH = 56;
+const LX = 24, LW = 236;     // 左侧分支框
+const RX = 646, RW = 236;    // 右侧分支框
+const NX = 902, NW = 340;    // 右侧注记栏
+
+txt(24, 30, "两格交界下挖：每层流程与抬头分流", 18, "#123b5c", "start", 700);
+
+/* 1 进入 */
+box(MX - 105, 50, 210, 42, "进入两格交界下挖", null, { fill: "#eef4fa", stroke: "#1f4e79" });
+down(MX, 92, 110);
+
+/* 2 对准 */
+box(MX - BW / 2, 110, BW, BH, "① 对准：站到“跨两列”的位置", "一轴取方块边界 0.0，另一轴取格中心 0.5");
+down(MX, 166, 184);
+
+/* 3 对齐判定 */
+dia(MX, 220, 290, 72, "对齐残差达标？");
+down(MX, 256, 276);
+txt(MX + 7, 266, "是", 11.5, "#1f4e79", "start", 700);
+left(MX - 145, LX + LW, 220, "#c2410c");
+txt(LX + LW + 18, 210, "否", 11.5, "#c2410c", "middle", 700);
+box(LX, 188, LW, 64, "重对齐（最多 3 轮）", "3 轮还不成 → 停手", { fill: "#fdf3ec", stroke: "#e0a184", color: "#a3301c" });
+
+/* 4 挖本列 */
+box(MX - BW / 2, 276, BW, BH, "② 低头 90°，挖本列", "目标格取自准心命中的方块");
+down(MX, 332, 350);
+
+/* 5 地板复核 */
+dia(MX, 386, 290, 72, "脚下仍是实心？");
+down(MX, 422, 442);
+txt(MX + 7, 432, "是", 11.5, "#1f4e79", "start", 700);
+left(MX - 145, LX + LW, 386, "#c2410c");
+txt(LX + LW + 18, 376, "否", 11.5, "#c2410c", "middle", 700);
+box(LX, 354, LW, 64, "有坠落风险 → 停手", "不站在会被挖掉的方块上", { fill: "#fdf3ec", stroke: "#e0a184", color: "#a3301c" });
+
+/* 6 转 90° 抬头 */
+box(MX - BW / 2, 442, BW, BH, "③ 转 90°，抬头找邻列", "准心离开本列，命中邻列那一格");
+down(MX, 498, 516);
+
+/* 7 抬头分流 */
+dia(MX, 552, 320, 80, "命中格与本层比：高还是低？");
+right(MX + 160, RX, 552, "#c2410c");
+txt(RX - 6, 540, "高于本层", 11, "#c2410c", "end", 700);
+box(RX, 514, RW, 76, "挡路的侧壁", "先打掉，再重扫一次", { fill: "#fdf3ec", stroke: "#e0a184", color: "#a3301c" });
+el("polyline", { points: `${RX + RW / 2},590 ${RX + RW / 2},618 ${MX + 45},618`, fill: "none", stroke: "#c2410c", "stroke-width": 1.4 });
+el("polygon", { points: `${MX + 45},618 ${MX + 55},612 ${MX + 55},624`, fill: "#c2410c" });
+
+down(MX, 592, 612);
+txt(MX + 7, 604, "低于本层", 11.5, "#1f4e79", "start", 700);
+
+/* 8 挖邻列 */
+box(MX - BW / 2, 612, BW, BH, "④ 挖邻列（同层、邻列）", "两列都通，这一层才算挖开");
+down(MX, 668, 686);
+
+/* 9 下落 */
+box(MX - BW / 2, 686, BW, BH, "⑤ 等下落一格，然后复位", "每层只做一次残差校验");
+down(MX, 742, 760);
+
+/* 10 是否到底 */
+dia(MX, 800, 270, 72, "已到 y = 52？");
+right(MX + 135, RX, 800, "#12855b");
+txt(RX - 6, 788, "是", 11, "#12855b", "end", 700);
+box(RX, 770, RW, 76, "交接：进入水平矿道", "井底可直接放工作台", { fill: "#eef7f1", stroke: "#7fb08a", color: "#12472f" });
+
+/* 否则回到挖本列 */
+el("polyline", {
+  points: `${MX - 135},800 8,800 8,304 ${MX - BW / 2 - 6},304`,
+  fill: "none", stroke: "#94a3b8", "stroke-width": 1.5
+});
+el("polygon", { points: `${MX - BW / 2},304 ${MX - BW / 2 - 9},298 ${MX - BW / 2 - 9},310`, fill: "#94a3b8" });
+txt(14, 786, "否：再挖一层", 11.5, "#94a3b8", "start", 700);
+
+/* 右侧注记 */
+const note = (x, y, w, title, body, color) => {
+  el("rect", { x, y, width: w, height: 28 + body.length * 17, rx: 9, fill: "#ffffff", stroke: color, "stroke-width": 1.2 });
+  txt(x + 13, y + 20, title, 12.5, color, "start", 700);
+  body.forEach((b, i) => txt(x + 13, y + 39 + i * 17, b, 11, "#64748b"));
+};
+note(NX, 64, NW, "目标格为什么取自准心", ["起伏地形上“脚下那层”会打到三米外的坡面。"], "#1f4e79");
+note(NX, 140, NW, "实测 y=66 → y=52", ["14 层、627 步，约 45 步/层，地板核验零失败。"], "#1f4e79");
+note(NX, 216, NW, "井底放工作台", ["两格宽井底 9 步成功；旧一格宽竖井连试 232 次全败。"], "#12855b");
+note(NX, 292, NW, "为什么先对齐再施工", ["两轴都在边界会跨四格，所以一轴 0.0、一轴 0.5；", "对齐 3 轮不成就不硬挖。"], "#c2410c");
+note(NX, 700, NW, "每层之后", ["不复位重对齐：人不横移，交界关系天然保持。"], "#94a3b8");
+</script>
+</body>
+</html>

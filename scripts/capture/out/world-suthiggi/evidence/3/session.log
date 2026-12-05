@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.9/runpy.py", line 197, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/local/lib/python3.9/runpy.py", line 87, in _run_code
+    exec(code, run_globals)
+  File "/workspace/wujie-world-starter/evaluation_adapters/practice_session.py", line 113, in <module>
+    main()
+  File "/workspace/wujie-world-starter/evaluation_adapters/practice_session.py", line 88, in main
+    config = package_config(archive)
+  File "/workspace/wujie-world-starter/evaluation_adapters/agent_config.py", line 44, in package_config
+    raise ValueError("agent.py and config.json must be at the ZIP root")
+ValueError: agent.py and config.json must be at the ZIP root

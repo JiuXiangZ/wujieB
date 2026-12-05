@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:980px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="980" height="560" viewBox="0 0 980 560"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#1f4e79", ACC = "#c2410c", GREEN = "#12855b", GREY = "#8fa3b5";
+
+txt(40, 44, "核心：换一次位，把原木挤到后面保住", 16, "#123b5c", "start", 700);
+txt(40, 68, "燃料按背包里的先后顺序吃整块；原木既能当燃料，又是烧木炭的原料——被烧掉就没有保底了。", 12, GREY);
+
+/* ---------- 两条相对顺序 ---------- */
+const S = 116, GAP = 8;
+const row = (y, items, label, labelColor, note) => {
+  txt(40, y - 12, label, 12.5, labelColor, "start", 700);
+  items.forEach(([name, mark], i) => {
+    const x = 40 + i * (S + GAP);
+    const hot = mark === "burn";
+    const keep = mark === "keep";
+    const fill = hot ? "#f0b8ae" : keep ? "#cfe6d8" : "#eef3f8";
+    const stroke = hot ? "#a3301c" : keep ? GREEN : "#b9cde0";
+    el("rect", { x, y, width: S, height: 54, rx: 8, fill, stroke, "stroke-width": hot || keep ? 1.7 : 1.1 });
+    txt(x + S / 2, y + 24, name, 12.5, hot ? "#a3301c" : keep ? "#12472f" : "#33475b", "middle", 700);
+    txt(x + S / 2, y + 44, hot ? "先被吃掉" : keep ? "保住了" : "排在后面", 10.5, hot ? "#a3301c" : keep ? GREEN : GREY, "middle");
+  });
+  txt(40 + 5 * (S + GAP) + 12, y + 24, note[0], 11.5, labelColor, "start", 700);
+  txt(40 + 5 * (S + GAP) + 12, y + 44, note[1], 11, GREY, "start");
+};
+
+row(116, [["原木", "burn"], ["木板", ""], ["木棍", ""], ["木镐", ""], ["工作台", ""]],
+    "自然顺序：原木排在最前", "#a3301c", ["第一次熔炼就吃掉整根原木", "→ 木炭的原料没了"]);
+row(232, [["木板", "burn"], ["木板", "burn"], ["原木", "keep"], ["木棍", ""], ["木镐", ""]],
+    "换位后：先把木板换成手持（顺序最前）", GREEN, ["只烧木板，原木被挤到后面", "→ 留着烧木炭、做火把"]);
+
+/* 箭头 */
+el("line", { x1: 20, y1: 150, x2: 20, y2: 262, stroke: "#c9d6e2", "stroke-width": 1.5 });
+el("polygon", { points: `20,272 14,260 26,260`, fill: "#c9d6e2" });
+
+/* ---------- 后果链 ---------- */
+const CY = 344;
+txt(40, CY - 14, "被烧掉原木的后果（矿道里没煤时）", 12.5, "#a3301c", "start", 700);
+const chain = ["原木被当燃料烧掉", "没煤就烧不出木炭", "做不出火把", "支线 5 分丢掉"];
+chain.forEach((s, i) => {
+  const x = 40 + i * 232;
+  el("rect", { x, y: CY, width: 206, height: 56, rx: 8, fill: "#fdf3ec", stroke: "#e0a184", "stroke-width": 1.2 });
+  txt(x + 103, CY + 34, s, 12, "#a3301c", "middle", 700);
+  if (i < chain.length - 1) {
+    el("line", { x1: x + 206, y1: CY + 28, x2: x + 224, y2: CY + 28, stroke: "#e0a184", "stroke-width": 1.5 });
+    el("polygon", { points: `${x + 232},${CY + 28} ${x + 220},${CY + 22} ${x + 220},${CY + 34}`, fill: "#e0a184" });
+  }
+});
+
+/* ---------- 机制小注 ---------- */
+el("rect", { x: 40, y: 430, width: 900, height: 96, rx: 10, fill: "#fbfcfd", stroke: "#dbe5ee" });
+txt(60, 458, "为什么“烧整块”这么要紧：每次熔炼固定扣 200 tick，燃料按顺序吃整块、余额进缓存带进下一次。", 12, "#33475b");
+txt(60, 482, "所以熔 3 次铁 = 600 tick = 2 块木板（第 3 次用缓存），第 4 次烧木炭再吃 1 块木板；整根原木 300 tick 一旦轮到就是一次性没了。", 12, "#33475b");
+txt(60, 508, "背包里石头、泥土会按捡取先后插进来，所以只能讲相对先后，不能讲“第几格”。", 11.5, GREY);
+</script>
+</body>
+</html>

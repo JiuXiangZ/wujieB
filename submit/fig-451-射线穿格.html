@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:1280px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="1280" height="640" viewBox="0 0 1280 640"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#1f4e79", ACC = "#c2410c", GREEN = "#12855b", GREY = "#8fa3b5";
+
+/* ================= 左：侧视几何 ================= */
+const EYEX = 190, EYEY = 130, D = 150;      // 眼位置、到邻列出面的水平距离
+const PX = v => EYEY + v * 200;             // 高度差 → 屏幕 y
+
+txt(60, 52, "射线穿格采样：先算哪一档能命中矿格", 16, "#123b5c", "start", 700);
+
+/* 邻列两块：上方石头、下方铁矿 */
+el("rect", { x: EYEX + D, y: PX(0.62) - 200, width: 170, height: 200, fill: "#cfd8e0", stroke: "#9fb0be" });
+el("rect", { x: EYEX + D, y: PX(0.62), width: 170, height: 200, fill: "#f2c9a0", stroke: "#c2410c", "stroke-width": 1.6 });
+txt(EYEX + D + 85, PX(0.62) + 116, "铁矿格", 13, "#a3301c", "middle", 700);
+txt(EYEX + D + 85, PX(0.62) - 92, "石头", 13, "#5b6b7c", "middle", 700);
+
+/* 眼与水平参考线 */
+el("circle", { cx: EYEX, cy: EYEY, r: 6, fill: BLUE });
+txt(EYEX - 10, EYEY - 12, "眼 52.62", 12, BLUE, "end", 700);
+el("line", { x1: EYEX, y1: EYEY, x2: EYEX + D + 170, y2: EYEY, stroke: "#c9d6e2", "stroke-dasharray": "5 4" });
+
+/* 边界距离标注 */
+el("line", { x1: EYEX + D, y1: EYEY + 250, x2: EYEX + D, y2: EYEY + 286, stroke: GREY });
+el("line", { x1: EYEX, y1: EYEY + 250, x2: EYEX, y2: EYEY + 286, stroke: GREY });
+el("line", { x1: EYEX, y1: EYEY + 268, x2: EYEX + D, y2: EYEY + 268, stroke: GREY, "marker-start": "url(#a)", "marker-end": "url(#a)" });
+txt(EYEX + D / 2, EYEY + 258, "边界距离 0.5 格", 11.5, GREY, "middle", 700);
+
+/* 两条射线：45° 打石头、60° 打到铁矿 */
+const ray45 = [EYEX + D, EYEY + D];
+const ray60 = [EYEX + D, EYEY + D * Math.tan(60 * Math.PI / 180)];
+el("line", { x1: EYEX, y1: EYEY, x2: ray45[0], y2: ray45[1], stroke: "#94a3b8", "stroke-width": 2 });
+el("circle", { cx: ray45[0], cy: ray45[1], r: 5, fill: "#94a3b8" });
+txt(ray45[0] + 12, ray45[1] - 8, "45°：撞石头", 12, "#5b6b7c", "start", 700);
+
+el("line", { x1: EYEX, y1: EYEY, x2: ray60[0], y2: ray60[1], stroke: GREEN, "stroke-width": 2.2 });
+el("circle", { cx: ray60[0], cy: ray60[1], r: 5, fill: GREEN });
+txt(ray60[0] + 12, ray60[1] + 4, "60°：命中铁矿（距离 1.01）", 12, GREEN, "start", 700);
+
+/* 允许区间 */
+el("line", { x1: EYEX + D - 10, y1: PX(0.62), x2: EYEX + D + 178, y2: PX(0.62), stroke: "#12855b", "stroke-width": 1.2, "stroke-dasharray": "6 4" });
+el("line", { x1: EYEX + D - 10, y1: PX(1.62), x2: EYEX + D + 178, y2: PX(1.62), stroke: "#12855b", "stroke-width": 1.2, "stroke-dasharray": "6 4" });
+txt(EYEX + D + 176, PX(0.62) - 8, "矿格顶 52", 11.5, GREEN, "end");
+txt(EYEX + D + 176, PX(1.62) + 16, "矿格底 51", 11.5, GREEN, "end");
+
+/* ================= 右：tanθ 数轴 ================= */
+const NX0 = 700, NX1 = 1200, NY = 240, TMAX = 4;
+const nx = t => NX0 + t / TMAX * (NX1 - NX0);
+txt(NX0, 120, "换算成 tanθ：只有 1.24 – 3.24 这一档能用", 14, "#123b5c", "start", 700);
+
+/* 轴 */
+el("line", { x1: NX0, y1: NY, x2: NX1, y2: NY, stroke: "#9fb0be", "stroke-width": 1.4 });
+[0, 1, 2, 3, 4].forEach(t => {
+  el("line", { x1: nx(t), y1: NY, x2: nx(t), y2: NY + 6, stroke: "#9fb0be" });
+  txt(nx(t), NY + 24, String(t), 11.5, GREY, "middle");
+});
+txt(NX1, NY + 46, "tanθ", 11.5, GREY, "end");
+
+/* 允许区间 */
+el("rect", { x: nx(1.24), y: NY - 20, width: nx(3.24) - nx(1.24), height: 40, fill: "#cfe6d8", "fill-opacity": 0.85 });
+el("rect", { x: nx(1.24), y: NY - 20, width: nx(3.24) - nx(1.24), height: 40, fill: "none", stroke: GREEN, "stroke-width": 1.3 });
+txt((nx(1.24) + nx(3.24)) / 2, NY - 30, "可用区间 1.24 – 3.24", 12, GREEN, "middle", 700);
+
+/* 两个档位 */
+const mark = (t, label, ok) => {
+  el("line", { x1: nx(t), y1: NY - 44, x2: nx(t), y2: NY + 16, stroke: ok ? GREEN : ACC, "stroke-width": 1.6 });
+  el("circle", { cx: nx(t), cy: NY - 44, r: 5, fill: ok ? GREEN : ACC });
+  txt(nx(t), NY + 62, label, 12, ok ? GREEN : ACC, "middle", 700);
+};
+mark(1.0, "45°（1.00）", false);
+mark(Math.tan(60 * Math.PI / 180), "60°（1.73）", true);
+
+txt(NX0, NY + 118, "判据：(眼高 − 矿格顶) / 边界距离 < tanθ < (眼高 − 矿格底) / 边界距离", 12, "#33475b");
+txt(NX0, NY + 142, "本题实测：眼高 52.62、矿格顶 52、边界距离 0.5 → 1.24 < tanθ < 3.24。", 12, "#33475b");
+txt(NX0, NY + 166, "所以同一位置 45° 读到石头、60° 读到铁矿——这不是试错，是算出来的。", 12, ACC, "start", 700);
+</script>
+</body>
+</html>

@@ -7,44 +7,37 @@ __pycache__/
 
 # ---- 运行产物（每次跑都会重新生成）----
 practice-output/
+practice-output*/
 agent.zip
+agent-craft.zip
+probe-p2.zip
 
 # ---- 探针：源码入库，产物与打包件不入库 ----
 probes/output/
 probes/*.zip
+probes/capture/
 
 # ---- 编辑器/系统杂项 ----
 .vscode/
 .DS_Store
 Thumbs.db
-practice-output*/
-agent-craft.zip
 .dsh-vision-router/
 .mnemon/
 .tmp-frames/
-probes/capture/
-probe-p2.zip
-practice-output*/
-agent-craft.zip
-.dsh-vision-router/
-.mnemon/
-.tmp-frames/
-probes/capture/
-probe-p2.zip
 gh-proxy.log
 gh-proxy.err
 hosts.bak-*
 
+# ---- 跑局产物与日志（不入库）----
 run/
-
-# ---- Minecraft 运行日志（每次跑都重新生成，不入库）----
 logs/
 
-# ---- 跑局回放、抽帧与一次性杂物（2026-12-05 增补，不入库）----
+# ---- 跑局回放、抽帧、一次性杂物 ----
 frames-*/
 *-replay.mp4
 *-part.mp4
 tmp-*.txt
 docs/_*.txt
-archive/*.py
-Meowta提交终版.zip
+
+# ---- 本地历史归档（旧报告、废稿图、回放、旧包，约 65 MB）不入库 ----
+archive/

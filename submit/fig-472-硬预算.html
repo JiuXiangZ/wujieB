@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#fff; font-family:"Microsoft YaHei","Segoe UI",sans-serif; }
+  .sheet { width:960px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+<svg id="fig" width="960" height="460" viewBox="0 0 960 460"></svg>
+</div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("fig");
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+const el = (n, a, parent) => (parent ? parent.appendChild(mk(n, a)) : svg.appendChild(mk(n, a)));
+const txt = (x, y, s, size, fill, anchor, weight) => {
+  const t = el("text", { x, y, "font-size": size, fill, "text-anchor": anchor || "start", "font-weight": weight || 400 });
+  t.textContent = s; return t;
+};
+const BLUE = "#1f4e79", ACC = "#c2410c", GREEN = "#12855b", GREY = "#8fa3b5";
+
+txt(40, 42, "超时要按步数硬判，不能等“某个计数相等”", 16, "#123b5c", "start", 700);
+txt(40, 66, "拆台段：预算是 240 步；旧判据下这一局在同一个位置原地转头 20,000 步。", 12, GREY);
+
+/* ---------- 左：旧判据 ---------- */
+el("rect", { x: 40, y: 96, width: 420, height: 116, rx: 10, fill: "#fdf3ec", stroke: "#e0a184", "stroke-width": 1.3 });
+txt(60, 124, "旧：偏移值相等才退出", 13, "#a3301c", "start", 700);
+txt(60, 148, "两个相差一档的偏移值永不相等 →", 11.5, "#8a5a44");
+txt(60, 168, "超时判定永远走不到 → 原地转头 20,000 步。", 11.5, "#8a5a44");
+txt(60, 194, "“判定条件写了，但某个分支永远走不到”", 11.5, "#a3301c", "start", 700);
+
+/* ---------- 右：现在 ---------- */
+el("rect", { x: 500, y: 96, width: 420, height: 116, rx: 10, fill: "#eef7f1", stroke: "#7fb08a", "stroke-width": 1.3 });
+txt(520, 124, "现在：按步数计硬预算", 13, "#12472f", "start", 700);
+txt(520, 148, "每段流程一开始就记下步数，到点直接退出该段，", 11.5, "#3d6350");
+txt(520, 168, "交给下一段或按兜底结束——不依赖任何计数相等。", 11.5, "#3d6350");
+txt(520, 194, "拆台段：240 步", 11.5, GREEN, "start", 700);
+
+/* ---------- 断裂轴条形对比 ---------- */
+const Y1 = 268, Y2 = 330, X0 = 300, W = 420;
+txt(40, Y1 + 5, "旧：原地转头", 12, "#a3301c", "start", 700);
+el("rect", { x: X0, y: Y1 - 14, width: W * 0.86, height: 28, fill: "#f0b8ae" });
+/* 断裂口 */
+el("path", { d: `M${X0 + W * 0.86},${Y1 - 14} l14,-6 l-8,20 l14,-6`, fill: "none", stroke: "#a3301c", "stroke-width": 2 });
+txt(X0 + W * 0.86 + 26, Y1 + 5, "20,000 步（约 83 倍预算）", 12, "#a3301c", "start", 700);
+
+txt(40, Y2 + 5, "现在：步数预算", 12, GREEN, "start", 700);
+el("rect", { x: X0, y: Y2 - 14, width: 12, height: 28, fill: GREEN });
+txt(X0 + 22, Y2 + 5, "240 步", 12, GREEN, "start", 700);
+
+/* 轴说明 */
+txt(X0, 392, "长度仅示意：预算 240 步 vs 实际 20,000 步，差约 83 倍。", 11, GREY);
+
+/* 结论条 */
+el("rect", { x: 40, y: 408, width: 880, height: 40, rx: 8, fill: "#fbfcfd", stroke: "#dbe5ee" });
+txt(60, 434, "教训：状态机里凡是“等某个值变成相等”的超时写法，都必须换成按步数递减的硬预算。", 12, "#33475b");
+</script>
+</body>
+</html>

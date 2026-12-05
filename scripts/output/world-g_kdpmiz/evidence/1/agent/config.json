@@ -1,0 +1,1 @@
+{"model": {"name": "offline-probe", "api_url": "http://127.0.0.1:35191/v1/chat/completions", "api_key": "66YjySB0yQgC7Wj_8jOmztRlo3urTyYutkCBf7dPm60"}, "agent": {"model_interval": 20}}
