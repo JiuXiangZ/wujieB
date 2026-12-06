@@ -60,6 +60,7 @@ B/
 ├── PROGRESS.md            实验台账（逐局记录，只增不删）
 ├── LEARNING.md            学习笔记（术语与踩坑）
 ├── internal-readme.md     内部台账（早期 47 KB 记录，含开发过程与已确认机制）
+├── 路径对照.md            新旧路径对照（重构前文档里的旧路径怎么换算）
 ├── src/exp-craft/         代码：agent.py / tree_stage.py（提交包核心）/ config.json / scenes-*.json
 ├── scripts/               自检与统计脚本（selfcheck_*.py、_stats_history.py、_gen_rain.py 等）
 ├── docs/                  参数速查（game-reference.md）、数据证明整理.md
@@ -81,34 +82,59 @@ B/
 |---|---|
 | MineDojo 开放世界环境 | 赛题环境本体；经官方镜像使用，未改动环境代码 |
 | Docker + 官方镜像 `streetartist/uestc-minecraft-controller` | 内含 MineDojo、Malmo 与 Xvfb，官方指定运行方式 |
-| 官方智能体开发包 `wujie-world-starter/` | 镜像入口、评测适配器与公开练习场景 |
+| 官方智能体开发包（本仓库 `vendor/`） | 练习入口 `practice.py`、模型客户端 `model_api.py`、评测适配器与公开练习场景 |
 | 赛事指定模型 `deepseek-flash` | 平台注入临时令牌；正文与思考量均计入单局 5M Token |
 | Python 3（镜像内） | 仅标准库；本地实验额外用 `requests`、`python-dotenv`（不进容器） |
 | 宿主环境 | Windows + Docker Desktop（WSL2 后端）；4 CPU / 2 GiB / 无 GPU，无需训练 |
 
 ### 3.2 平台运行
 
-按官方流程把开发包目录挂到容器 `/workspace`，由框架拉起环境并在容器内注入模型令牌——**选手代码不含任何密钥**。
+按官方流程把开发包目录挂到容器 `/workspace`，由框架拉起环境并在容器内注入模型令牌——**选手代码不含任何密钥，也不需要任何手工配置**。接入细节见 3.4。
 
 ### 3.3 本地复现（与平台同一条链路）
+
+前提：把**本仓库根目录**挂到容器 `/workspace`，官方开发包在其中的 `vendor/`。命令里所有 `/workspace/...` 路径都对应仓库里的同名文件。
 
 ```powershell
 # 1) 打包：根目录放 agent.py / config.json / tree_stage.py
 Compress-Archive -Path src\exp-craft\agent.py,src\exp-craft\config.json,src\exp-craft\tree_stage.py `
   -DestinationPath run\agent.zip -Force
 
-# 2) 跑一局
-docker run --rm --mount "type=bind,source=<开发包目录>,target=/workspace" `
-  -e PYTHONPATH=/workspace -e UESTC_MODEL_API_URL=<网关> `
-  -e UESTC_MODEL_API_KEY=<令牌> -e UESTC_MODEL_NAME=deepseek-flash `
+# 2) 跑一局（入口是开发包的 practice.py，必须带 -a python3 -u 这一段）
+docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --shm-size 512m `
+  --mount "type=bind,source=<仓库根目录>,target=/workspace" --workdir /tmp `
+  -e PYTHONPATH=/workspace -e PYTHONDONTWRITEBYTECODE=1 `
+  -e UESTC_MODEL_API_URL=<接口地址> `
+  -e UESTC_MODEL_API_KEY=<令牌> `
+  -e UESTC_MODEL_NAME=<模型名；正式评测为 deepseek-flash> `
   --entrypoint xvfb-run streetartist/uestc-minecraft-controller `
+  -a python3 -u /workspace/vendor/practice.py `
   --package /workspace/run/agent.zip --scenes /workspace/src/exp-craft/scenes-full-iron.json `
   --output /workspace/run/out
 ```
 
+两个可选开关：
+
+- **完全离线自检**（不调模型）可加 `--network none`；**要调模型时必须去掉**。
+- 若模型网关要走宿主机代理，另加 `-e HTTPS_PROXY=... -e HTTP_PROXY=...`，并**必须同时**加 `-e NO_PROXY=127.0.0.1,localhost,0.0.0.0`——框架会在 `127.0.0.1` 上起一个本地计量网关，漏了它会被代理劫持、0 步断连。
+
 产物：`out/world-xxxx/result.json`（里程碑、deaths、invalid_actions、Token、耗时）、`evidence/steps.jsonl`（逐步动作与观测）、`review.html` / `replay.mp4`（回放）。
 
-### 3.4 改完先跑自检（0 成本）
+### 3.4 平台模型 API 是怎么接进来的
+
+**接平台 API 不需要我们做任何事，也不需要手工填任何字段。**
+
+1. 官方加载器解压 `agent.zip`，读其中的 `config.json`；
+2. 加载器用**运行时凭据**把 `config.json` 重写一遍——模型名、接口地址、令牌都由平台注入（本地跑则由环境变量提供），见开发包 `evaluation_adapters/practice_session.py` 的 `runtime_package`；
+3. 重写后的配置通过 `Agent.configure(config)` 交给我们，程序再用它建立模型客户端。
+
+所以 `config.json` 的 `model.name` / `model.api_url` / `model.api_key` **三项留空是故意的**——它们是"等平台填"的槽位，不是漏填。
+
+评委手工跑一局时只需给凭据，二选一：环境变量 `UESTC_MODEL_API_URL` + `UESTC_MODEL_API_KEY` + `UESTC_MODEL_NAME`；或评测代理 `EVALUATION_API_URL` + `EVALUATION_API_TOKEN`（两个必须同时给，同时存在时优先走代理）。也可以直接把 `config.json` 的三项改成具体值。
+
+代码只通过开发包的 `model_api.ModelClient` 发起调用，因此换端点、换模型名都不用改代码。`model_api.py` 由官方开发包提供、不在提交包内。
+
+### 3.5 改完先跑自检（0 成本）
 
 ```powershell
 $env:PYTHONUTF8="1"      # Windows 控制台默认 GBK，不设这个会把 ✗ 打不出来
@@ -119,7 +145,7 @@ Get-ChildItem scripts\selfcheck_*.py | ForEach-Object {
 
 当前 **44 / 54 通过**；未通过的 10 个里有引用已改名属性（如 `site_dir`）与旧断言，属已知旧账，不影响主链路。
 
-### 3.5 关键参数
+### 3.6 关键参数
 
 | 项 | 取值 |
 |---|---|
